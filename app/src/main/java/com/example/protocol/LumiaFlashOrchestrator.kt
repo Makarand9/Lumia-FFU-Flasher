@@ -355,8 +355,14 @@ class LumiaFlashOrchestrator(
 
             onStatusUpdate("Waiting for phone to reboot and reappear in Flash mode...")
             AppLogger.log("SetDeviceMode sent; waiting for USB detach/re-attach in Flash/Bootloader mode...")
-            val arrived = usbTransport.waitForArrival(timeoutMs = 25_000L)
-                ?: throw WPinternalsException("Timed out waiting for phone to reappear over USB after SetDeviceMode.")
+            val arrived = usbTransport.waitForArrival(
+                timeoutMs = 25_000L,
+                previousDeviceName = deviceSummary.deviceName,
+                previousProductId = deviceSummary.productId
+            ) ?: throw WPinternalsException(
+                "Phone did not reboot into Flash mode within 25s after sending SetDeviceMode. " +
+                    "Check the Hex Log for which USB Interface # was used, select a different Vendor-Specific (0xFF) interface in the Interface Chooser, and try again."
+            )
 
             if (!arrived.hasPermission) {
                 onStatusUpdate("Re-requesting USB permission for ${arrived.productName ?: arrived.deviceName}...")
@@ -367,8 +373,9 @@ class LumiaFlashOrchestrator(
             }
         }
 
-        // Now ensure the phone is in FlashApp mode (handles BootManager -> FlashApp if it booted into BootManager first)
-        val (flashConn, _) = ensureFlashAppMode(chosenInterfaceId = chosenInterfaceId, onStatusUpdate = onStatusUpdate)
+        // Now ensure the phone is in FlashApp mode (handles BootManager -> FlashApp if it booted into BootManager first).
+        // Pass chosenInterfaceId = null so the stale Normal-mode interface index is not reused on the Flash-mode USB device.
+        val (flashConn, _) = ensureFlashAppMode(chosenInterfaceId = null, onStatusUpdate = onStatusUpdate)
         flashConn.close()
 
         val activeDevice = usbTransport.selectedDevice.value
@@ -433,8 +440,11 @@ class LumiaFlashOrchestrator(
         }
 
         onStatusUpdate("Waiting for phone to reappear in Normal mode...")
-        var arrived = usbTransport.waitForArrival(timeoutMs = 30_000L)
-            ?: throw WPinternalsException("Timed out waiting for phone to reappear over USB after rebooting to Normal mode.")
+        var arrived = usbTransport.waitForArrival(
+            timeoutMs = 30_000L,
+            previousDeviceName = deviceSummary.deviceName,
+            previousProductId = deviceSummary.productId
+        ) ?: throw WPinternalsException("Timed out waiting for phone to reappear over USB after rebooting to Normal mode.")
 
         // Original C#: SwitchModeViewModel.NewDeviceArrived lines 678-683:
         // else if ((CurrentMode == PhoneInterfaces.Lumia_Bootloader) && (TargetMode == PhoneInterfaces.Lumia_Normal))
@@ -498,8 +508,11 @@ class LumiaFlashOrchestrator(
             }
 
             onStatusUpdate("Waiting for Lumia to reconnect in Flash mode...")
-            currentSummary = usbTransport.waitForArrival(timeoutMs = 25_000L)
-                ?: throw WPinternalsException("Timed out waiting for Lumia to reconnect after SetDeviceMode.")
+            currentSummary = usbTransport.waitForArrival(
+                timeoutMs = 25_000L,
+                previousDeviceName = currentSummary.deviceName,
+                previousProductId = currentSummary.productId
+            ) ?: throw WPinternalsException("Timed out waiting for Lumia to reconnect after SetDeviceMode.")
         }
 
         val initialConn = usbTransport.openConnection(currentSummary.deviceName)

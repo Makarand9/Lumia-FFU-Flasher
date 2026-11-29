@@ -93,6 +93,10 @@ class FlasherViewModel(application: Application) : AndroidViewModel(application)
         usbTransport.refreshDevices()
     }
 
+    fun onUsbDeviceAttached(device: android.hardware.usb.UsbDevice?) {
+        usbTransport.onUsbDeviceAttached(device)
+    }
+
     fun requestUsbPermission(device: UsbDeviceSummary) {
         viewModelScope.launch {
             usbTransport.requestPermission(device.deviceName)

@@ -581,7 +581,7 @@ private fun UsbDeviceCard(
 
             Spacer(modifier = Modifier.height(10.dp))
             Text(
-                text = "USB Interface Chooser (Normal/Label mode exposes multiple interfaces; Label mode defaults to MI_04; TODO(UNVERIFIED): Normal mode Windows OldCombiInterfaceGuid/NewCombiInterfaceGuid interface index is not in C# source — select target interface):",
+                text = "USB Interface Chooser (Auto matches WPinternals MS OS GUIDs like NewCombiInterfaceGuid or skips MTP Class 0x06 to pick Vendor-Specific 0xFF; tap any interface below to override):",
                 style = MaterialTheme.typography.labelSmall,
                 color = LumiaCyan
             )
@@ -601,7 +601,7 @@ private fun UsbDeviceCard(
                     modifier = Modifier.testTag("interface_chooser_auto")
                 )
                 Text(
-                    text = "Auto (MI_04 for Label PIDs 0660/0713/0A01, else first Bulk IN+OUT interface per USBDevice.InitializeInterfaces)",
+                    text = "Auto (MS OS GUID match -> Label MI_04 -> Normal Vendor-Specific 0xFF skipping MTP)",
                     style = MaterialTheme.typography.labelSmall,
                     color = if (selectedInterfaceId == null) TelemetryGreen else TextSecondary
                 )
@@ -609,6 +609,16 @@ private fun UsbDeviceCard(
 
             device.interfaces.forEach { intf ->
                 val isSelected = selectedInterfaceId == intf.id
+                val classHint = when (intf.interfaceClass) {
+                    0x06 -> "MTP/Still Image"
+                    0x08 -> "Mass Storage"
+                    0xFF -> "Vendor-Specific"
+                    0x02, 0x0A -> "CDC/Serial"
+                    0x03 -> "HID"
+                    else -> "Class 0x${"%02X".format(intf.interfaceClass)}"
+                }
+                val nameSuffix = intf.name?.takeIf { it.isNotBlank() }?.let { " • \"$it\"" } ?: ""
+                val altSuffix = if (intf.alternateSetting != 0) " alt=${intf.alternateSetting}" else ""
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -623,11 +633,20 @@ private fun UsbDeviceCard(
                             onClick = { onSelectInterface(intf.id) },
                             modifier = Modifier.testTag("interface_chooser_${intf.id}")
                         )
-                        Text(
-                            text = "Interface #${intf.id} (Class 0x${"%02X".format(intf.interfaceClass)}, Sub 0x${"%02X".format(intf.interfaceSubclass)}, Proto 0x${"%02X".format(intf.interfaceProtocol)})",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (isSelected) LumiaCyan else TextSecondary
-                        )
+                        Column {
+                            Text(
+                                text = "IF #${intf.id}$altSuffix [$classHint]$nameSuffix (0x${"%02X".format(intf.interfaceClass)}/0x${"%02X".format(intf.interfaceSubclass)}/0x${"%02X".format(intf.interfaceProtocol)})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isSelected) LumiaCyan else if (intf.interfaceClass == 0xFF) TelemetryGreen else TextSecondary
+                            )
+                            if (intf.matchedWPinternalsGuidLabel != null || intf.msOsInterfaceGuid != null) {
+                                Text(
+                                    text = "GUID: ${intf.matchedWPinternalsGuidLabel ?: intf.msOsInterfaceGuid}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = LumiaCyan
+                                )
+                            }
+                        }
                     }
                     intf.endpoints.forEach { ep ->
                         Text(
@@ -640,33 +659,16 @@ private fun UsbDeviceCard(
             }
 
             Spacer(modifier = Modifier.height(12.dp))
-            Row(
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                if (showBootToNormalButton) {
-                    OutlinedButton(
-                        onClick = onPromptBootToNormal,
-                        enabled = !isProbing,
-                        modifier = Modifier.testTag("boot_to_normal_mode_button")
-                    ) {
-                        Text("Boot to Normal mode")
-                    }
-                }
-
-                OutlinedButton(
-                    onClick = onPromptSwitchRunningPhoneToFlash,
-                    enabled = !isProbing,
-                    modifier = Modifier.testTag("switch_running_phone_to_flash_button")
-                ) {
-                    Text("Switch running phone to Flash mode")
-                }
-
                 if (!device.hasPermission) {
                     Button(
                         onClick = onRequestPermission,
-                        modifier = Modifier.testTag("request_usb_permission_button")
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("request_usb_permission_button")
                     ) {
                         Text(stringResource(R.string.probe_request_perm_btn))
                     }
@@ -674,7 +676,9 @@ private fun UsbDeviceCard(
                     Button(
                         onClick = onRunProbe,
                         enabled = !isProbing,
-                        modifier = Modifier.testTag("run_probe_button")
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("run_probe_button")
                     ) {
                         if (isProbing) {
                             CircularProgressIndicator(
@@ -684,6 +688,28 @@ private fun UsbDeviceCard(
                             Spacer(modifier = Modifier.width(8.dp))
                         }
                         Text(stringResource(R.string.probe_identify_btn))
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = onPromptSwitchRunningPhoneToFlash,
+                    enabled = !isProbing,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("switch_running_phone_to_flash_button")
+                ) {
+                    Text("Switch running phone to Flash mode")
+                }
+
+                if (showBootToNormalButton) {
+                    OutlinedButton(
+                        onClick = onPromptBootToNormal,
+                        enabled = !isProbing,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("boot_to_normal_mode_button")
+                    ) {
+                        Text("Boot to Normal mode")
                     }
                 }
             }

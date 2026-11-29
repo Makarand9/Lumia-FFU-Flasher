@@ -46,18 +46,22 @@ class NokiaCareSuiteModel(
             val request = buildJsonRpcRequest(id, jsonMethod, params)
             val outBuffer = request.toByteArray(StandardCharsets.US_ASCII)
 
+            val ifaceInfo = "IF#${usbConnection.claimedInterface.id}" +
+                "(alt=${usbConnection.claimedInterface.alternateSetting}, " +
+                "OUT=0x${"%02X".format(usbConnection.outputEndpoint.address)}" +
+                (usbConnection.matchedGuidLabel?.let { ", $it" } ?: "") + ")"
             val fullHex = HexConverter.convertHexToString(outBuffer, " ", maxBytes = outBuffer.size)
             try {
                 usbConnection.writePipe(outBuffer, 0, outBuffer.size)
                 AppLogger.logHexExchange(
-                    label = "NCSd JSON-RPC ($jsonMethod)",
+                    label = "NCSd JSON-RPC ($jsonMethod) on $ifaceInfo",
                     txHex = fullHex,
                     rxHex = "<async write: no reply awaited (ASCII: $request)>",
                     status = "SENT (${outBuffer.size}B)"
                 )
             } catch (ex: Exception) {
                 AppLogger.logHexExchange(
-                    label = "NCSd JSON-RPC ($jsonMethod)",
+                    label = "NCSd JSON-RPC ($jsonMethod) on $ifaceInfo",
                     txHex = fullHex,
                     rxHex = "<write error: ${ex.message}>",
                     status = "ERR"
