@@ -1,0 +1,44 @@
+<resources>
+    <string name="app_name">Lumia FFU Flasher</string>
+    <string name="app_subtitle">Nokia Lumia 1020 USB OTG FFU Protocol Port (WPinternals MIT)</string>
+    <string name="nav_probe">PROBE</string>
+    <string name="nav_dry_run">DRY RUN</string>
+    <string name="nav_flash">FLASH</string>
+    <string name="nav_about">ABOUT</string>
+
+    <string name="cd_share_log">Share session log file</string>
+    <string name="cd_usb_refresh">Scan connected USB OTG devices</string>
+
+    <string name="probe_title">1. USB OTG Hardware Probe (Read-Only)</string>
+    <string name="probe_subtitle">Enumerates USB VID/PID/interfaces/endpoints and runs only read-only identify queries (NOKI, NOKV, NOKXFR, NOKT) from WPinternals.</string>
+    <string name="probe_scan_btn">Scan USB</string>
+    <string name="probe_no_devices">No USB OTG devices detected. Connect your Nokia Lumia 1020 via a USB OTG adapter to your Pixel 6a.</string>
+    <string name="probe_request_perm_btn">Grant USB Permission</string>
+    <string name="probe_identify_btn">Run Read-Only Identify Queries</string>
+    <string name="probe_switch_to_flash_btn">Switch to FlashApp Mode</string>
+    <string name="probe_hex_log_title">USB Wire Hex Log</string>
+    <string name="probe_clear_log_btn">Clear Log</string>
+
+    <string name="dry_run_title">2. FFU Dry Run &amp; Write Plan</string>
+    <string name="dry_run_subtitle">Streams the .ffu via Storage Access Framework, verifies Platform ID &amp; protocol mask against the probed Lumia, and prints every USB write FLASH would execute. Sends zero bytes to the phone.</string>
+    <string name="dry_run_pick_ffu_btn">Pick .FFU File (SAF)</string>
+    <string name="dry_run_write_plan_title">Planned USB Bulk Write Sequence</string>
+
+    <string name="flash_title">3. Stock Signed FFU Flash</string>
+    <string name="flash_locked_hint">FLASH is locked until a DRY RUN succeeds for the currently connected phone and selected .FFU file.</string>
+    <string name="flash_confirm_label">Type FLASH in all caps to unlock the flash button</string>
+    <string name="flash_confirm_placeholder">FLASH</string>
+    <string name="flash_execute_btn">START FOREGROUND FFU FLASH</string>
+
+    <string name="share_log_btn">Share Timestamped Log File</string>
+
+    <string name="about_title">About Lumia FFU Flasher</string>
+    <string name="about_credit_lead">Protocol implementation ported from WPinternals (C#) to Kotlin for Android USB Host API. Original WPinternals authored by Rene Lergner (@Heathcliff74xda).</string>
+    <string name="about_winusbnet_credit">WinUSBNet USB layer replaced with Android android.hardware.usb (Original WinUSBNet Copyright (c) 2010 Thomas Bleeker, www.madwizard.org).</string>
+    <string name="about_ufp_credit">Unified Flashing Platform (UFP) extensions Copyright (c) 2024 The DuoWOA authors.</string>
+    <string name="about_mit_license">Copyright (c) 2018, Rene Lergner - @Heathcliff74xda\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the \"Software\"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.</string>
+
+    <string name="notif_title">Lumia FFU Flasher (USB OTG)</string>
+    <string name="notif_channel_name">Lumia FFU Flashing Service</string>
+    <string name="notif_channel_desc">Foreground USB OTG flashing progress and wake lock notification</string>
+</resources>

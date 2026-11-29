@@ -1,0 +1,579 @@
+/*  WinUSBNet library port to Android USB Host API
+ *  Original WinUSBNet (C) 2010 Thomas Bleeker (www.madwizard.org)
+ *  Original WPinternals (C) 2018 Rene Lergner - @Heathcliff74xda
+ *  Licensed under the MIT license.
+ */
+
+package com.example.usb
+
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.hardware.usb.UsbConstants
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbDeviceConnection
+import android.hardware.usb.UsbEndpoint
+import android.hardware.usb.UsbInterface
+import android.hardware.usb.UsbManager
+import android.os.Build
+import androidx.core.content.ContextCompat
+import com.example.protocol.HexConverter
+import com.example.protocol.PhoneInterfaces
+import com.example.protocol.WPinternalsException
+import com.example.util.AppLogger
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+
+/**
+ * UI representation of a USB endpoint.
+ * Replaces `MadWizard.WinUSBNet.USBPipe` / `WINUSB_PIPE_INFORMATION`.
+ */
+data class UsbEndpointSummary(
+    val address: Int,
+    val direction: String,
+    val type: String,
+    val maxPacketSize: Int
+)
+
+/**
+ * UI representation of a USB interface.
+ * Replaces `MadWizard.WinUSBNet.USBInterface` / `USB_INTERFACE_DESCRIPTOR`.
+ */
+data class UsbInterfaceSummary(
+    val id: Int,
+    val interfaceClass: Int,
+    val interfaceSubclass: Int,
+    val interfaceProtocol: Int,
+    val endpoints: List<UsbEndpointSummary>
+)
+
+/**
+ * UI representation of a connected USB device.
+ * Replaces `MadWizard.WinUSBNet.USBDeviceInfo` & `USBDeviceDescriptor`.
+ */
+data class UsbDeviceSummary(
+    val deviceName: String,
+    val vendorId: Int,
+    val productId: Int,
+    val manufacturerName: String?,
+    val productName: String?,
+    val serialNumber: String?,
+    val hasPermission: Boolean,
+    val detectedPhoneInterface: PhoneInterfaces?,
+    val interfaces: List<UsbInterfaceSummary>
+) {
+    val vidHex: String get() = String.format("0x%04X", vendorId)
+    val pidHex: String get() = String.format("0x%04X", productId)
+}
+
+/**
+ * Replaces `MadWizard.WinUSBNet.USBDevice` and `MadWizard.WinUSBNet.USBPipe`
+ * using Android's `UsbDeviceConnection`, `UsbInterface`, and `UsbEndpoint`.
+ */
+class AndroidUsbConnection(
+    val usbDevice: UsbDevice,
+    private val connection: UsbDeviceConnection,
+    private val claimedInterface: UsbInterface,
+    val inputEndpoint: UsbEndpoint,
+    val outputEndpoint: UsbEndpoint
+) : AutoCloseable {
+
+    val usbLock = Any()
+    var lastWrittenBytes: ByteArray? = null
+        private set
+
+    /**
+     * Original C#: `USBPipe.Write(byte[] buffer, int offset, int length)` in `WinUSBNet/USBPipe.cs`
+     * Note: `UsbDeviceConnection.bulkTransfer` on Android splits large buffers internally on modern kernels,
+     * but chunking writes at 16 KB..64 KB (or sending contiguous blocks up to max transfer) ensures compatibility across USB OTG controllers.
+     * IMPORTANT: In Nokia UEFI Flash protocol, each command packet (including `SendFfuPayloadV1` / `V2`) is a single logical transfer.
+     * Android's `bulkTransfer(endpoint, buffer, offset, length, timeout)` passes the buffer directly to `usbdevfs` which handles scatter-gather up to several megabytes on Android 14 (Pixel 6a).
+     */
+    fun writePipe(buffer: ByteArray, offset: Int = 0, length: Int = buffer.size, timeoutMs: Int = 15000) {
+        val snapLen = length.coerceAtMost(16)
+        val snap = ByteArray(snapLen)
+        System.arraycopy(buffer, offset, snap, 0, snapLen)
+        lastWrittenBytes = snap
+
+        val transferred = connection.bulkTransfer(outputEndpoint, buffer, offset, length, timeoutMs)
+        if (transferred < 0 || transferred != length) {
+            val hexPreview = HexConverter.convertHexToString(snap, "")
+            throw WPinternalsException(
+                "Failed to write to pipe: $hexPreview",
+                "Transferred $transferred of $length bytes on OUT endpoint 0x${String.format("%02X", outputEndpoint.address)}",
+                lastCommandHex = hexPreview
+            )
+        }
+    }
+
+    /**
+     * Original C#: `USBPipe.Read(byte[] buffer, int offset, int length)` in `WinUSBNet/USBPipe.cs`
+     */
+    fun readPipe(buffer: ByteArray, offset: Int = 0, length: Int = buffer.size, timeoutMs: Int = 15000): Int {
+        val readCount = connection.bulkTransfer(inputEndpoint, buffer, offset, length, timeoutMs)
+        if (readCount < 0) {
+            val lastHex = lastWrittenBytes?.let { HexConverter.convertHexToString(it, "") }
+            throw WPinternalsException(
+                "Failed to read from pipe.",
+                "bulkTransfer returned $readCount on IN endpoint 0x${String.format("%02X", inputEndpoint.address)}",
+                lastCommandHex = lastHex
+            )
+        }
+        return readCount
+    }
+
+    /**
+     * Original C#: `NokiaPhoneModel.Dispose(bool disposing)` / `USBDevice.Dispose()`
+     */
+    override fun close() {
+        try {
+            connection.releaseInterface(claimedInterface)
+        } catch (_: Exception) {
+        }
+        try {
+            connection.close()
+        } catch (_: Exception) {
+        }
+    }
+}
+
+/**
+ * Ported from `ViewModels/PhoneNotifierViewModel.cs` (`WPinternals.PhoneNotifierViewModel`)
+ * and `WinUSBNet/USBNotifier.cs` (`MadWizard.WinUSBNet.USBNotifier`).
+ *
+ * Handles USB device enumeration, VID/PID mode classification, permission requests,
+ * attach/detach broadcast events during Lumia mode switches, and opening bulk IN/OUT pipes.
+ */
+class AndroidUsbTransport(context: Context) {
+
+    private val appContext = context.applicationContext
+    private val usbManager: UsbManager? = appContext.getSystemService(Context.USB_SERVICE) as? UsbManager
+
+    private val _devices = MutableStateFlow<List<UsbDeviceSummary>>(emptyList())
+    val devices: StateFlow<List<UsbDeviceSummary>> = _devices.asStateFlow()
+
+    private val _selectedDevice = MutableStateFlow<UsbDeviceSummary?>(null)
+    val selectedDevice: StateFlow<UsbDeviceSummary?> = _selectedDevice.asStateFlow()
+
+    @Volatile
+    private var pendingPermissionDeferred: CompletableDeferred<Boolean>? = null
+
+    @Volatile
+    private var pendingArrivalDeferred: CompletableDeferred<UsbDeviceSummary>? = null
+
+    val operationMutex = Mutex()
+
+    private val usbReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                ACTION_USB_PERMISSION -> {
+                    val device: UsbDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+                    }
+                    val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+                    AppLogger.log("USB permission result for ${device?.deviceName ?: "device"}: granted=$granted")
+                    refreshDevices()
+                    pendingPermissionDeferred?.complete(granted)
+                    pendingPermissionDeferred = null
+                }
+
+                UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+                    val device: UsbDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+                    }
+                    AppLogger.log(
+                        "USB_DEVICE_ATTACHED: ${device?.deviceName} VID=0x${
+                            String.format("%04X", device?.vendorId ?: 0)
+                        } PID=0x${String.format("%04X", device?.productId ?: 0)}"
+                    )
+                    refreshDevices()
+                    val summary = _devices.value.find { it.deviceName == device?.deviceName }
+                        ?: _devices.value.firstOrNull()
+                    if (summary != null) {
+                        pendingArrivalDeferred?.complete(summary)
+                        pendingArrivalDeferred = null
+                    }
+                }
+
+                UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                    val device: UsbDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+                    }
+                    AppLogger.log("Lumia disconnected (USB_DEVICE_DETACHED: ${device?.deviceName})")
+                    refreshDevices()
+                }
+            }
+        }
+    }
+
+    init {
+        try {
+            val filter = IntentFilter().apply {
+                addAction(ACTION_USB_PERMISSION)
+                addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+                addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+            }
+            ContextCompat.registerReceiver(
+                appContext,
+                usbReceiver,
+                filter,
+                ContextCompat.RECEIVER_EXPORTED
+            )
+        } catch (e: Exception) {
+            AppLogger.logException(e, "USB BroadcastReceiver registration warning")
+        }
+        refreshDevices()
+    }
+
+    /**
+     * Original C#: `PhoneNotifierViewModel.LumiaNotifier_Arrival(object sender, USBEvent e)` in `ViewModels/PhoneNotifierViewModel.cs`
+     * Maps VID & PID to `PhoneInterfaces` prior to `GetFlashAppType()` (`NOKV`) refinement.
+     */
+    fun classifyPreliminaryInterface(vid: Int, pid: Int): PhoneInterfaces? {
+        if (vid == 0x0421 || vid == 0x045E) {
+            return when (pid) {
+                0x0658 -> PhoneInterfaces.UFP
+                0x062A -> PhoneInterfaces.SimpleIO
+                0x0660, 0x0713, 0x0A01 -> PhoneInterfaces.Lumia_Label
+                0x0661, 0x06FC, 0x0A00 -> PhoneInterfaces.Lumia_Normal
+                0x066E, 0x0714, 0x0A02, 0x05EE -> PhoneInterfaces.Lumia_Flash // Refined via GetFlashAppType() (NOKV)
+                else -> null
+            }
+        } else if (vid == 0x05C6) {
+            return when (pid) {
+                0x9008 -> PhoneInterfaces.Qualcomm_Download
+                0x9006 -> PhoneInterfaces.Lumia_BadMassStorage
+                else -> null
+            }
+        }
+        return null
+    }
+
+    /**
+     * Enumerates connected USB devices via Android `UsbManager.getDeviceList()`.
+     * Replaces `USBDevice.GetDevices(Guid)` in `WinUSBNet/USBDevice.cs`.
+     */
+    fun refreshDevices(): List<UsbDeviceSummary> {
+        val manager = usbManager ?: return emptyList()
+        val rawMap = try {
+            manager.deviceList ?: emptyMap()
+        } catch (e: Throwable) {
+            AppLogger.logException(e, "UsbManager.getDeviceList unavailable")
+            emptyMap()
+        }
+        val summaries = rawMap.values.map { dev ->
+            val ifaceList = mutableListOf<UsbInterfaceSummary>()
+            for (i in 0 until dev.interfaceCount) {
+                val iface = dev.getInterface(i)
+                val epList = mutableListOf<UsbEndpointSummary>()
+                for (k in 0 until iface.endpointCount) {
+                    val ep = iface.getEndpoint(k)
+                    val dirStr = if (ep.direction == UsbConstants.USB_DIR_IN) "IN" else "OUT"
+                    val typeStr = when (ep.type) {
+                        UsbConstants.USB_ENDPOINT_XFER_BULK -> "BULK"
+                        UsbConstants.USB_ENDPOINT_XFER_INT -> "INTERRUPT"
+                        UsbConstants.USB_ENDPOINT_XFER_ISOC -> "ISOCHRONOUS"
+                        UsbConstants.USB_ENDPOINT_XFER_CONTROL -> "CONTROL"
+                        else -> "UNKNOWN"
+                    }
+                    epList.add(
+                        UsbEndpointSummary(
+                            address = ep.address,
+                            direction = dirStr,
+                            type = typeStr,
+                            maxPacketSize = ep.maxPacketSize
+                        )
+                    )
+                }
+                ifaceList.add(
+                    UsbInterfaceSummary(
+                        id = iface.id,
+                        interfaceClass = iface.interfaceClass,
+                        interfaceSubclass = iface.interfaceSubclass,
+                        interfaceProtocol = iface.interfaceProtocol,
+                        endpoints = epList
+                    )
+                )
+            }
+            val hasPerm = try {
+                manager.hasPermission(dev)
+            } catch (_: Exception) {
+                false
+            }
+            val safeManufacturer = try {
+                dev.manufacturerName
+            } catch (_: SecurityException) {
+                null
+            }
+            val safeProduct = try {
+                dev.productName
+            } catch (_: SecurityException) {
+                null
+            }
+            val safeSerial = if (hasPerm) {
+                try {
+                    dev.serialNumber
+                } catch (_: SecurityException) {
+                    null
+                }
+            } else null
+
+            UsbDeviceSummary(
+                deviceName = dev.deviceName,
+                vendorId = dev.vendorId,
+                productId = dev.productId,
+                manufacturerName = safeManufacturer,
+                productName = safeProduct,
+                serialNumber = safeSerial,
+                hasPermission = hasPerm,
+                detectedPhoneInterface = classifyPreliminaryInterface(dev.vendorId, dev.productId),
+                interfaces = ifaceList
+            )
+        }.sortedWith(
+            compareByDescending<UsbDeviceSummary> { it.detectedPhoneInterface != null }
+                .thenBy { it.deviceName }
+        )
+
+        _devices.value = summaries
+        val currentSel = _selectedDevice.value
+        _selectedDevice.value = summaries.find { it.deviceName == currentSel?.deviceName }
+            ?: summaries.firstOrNull { it.detectedPhoneInterface != null }
+            ?: summaries.firstOrNull()
+
+        return summaries
+    }
+
+    fun selectDevice(deviceName: String) {
+        val match = _devices.value.find { it.deviceName == deviceName }
+        if (match != null) {
+            _selectedDevice.value = match
+        }
+    }
+
+    /**
+     * Requests Android USB Host permission for the specified device and awaits user approval.
+     */
+    suspend fun requestPermission(deviceName: String): Boolean {
+        val manager = usbManager ?: return false
+        val dev = manager.deviceList?.get(deviceName) ?: return false
+        if (manager.hasPermission(dev)) {
+            refreshDevices()
+            return true
+        }
+        val deferred = CompletableDeferred<Boolean>()
+        pendingPermissionDeferred = deferred
+
+        val intent = Intent(ACTION_USB_PERMISSION).setPackage(appContext.packageName)
+        val pendingIntent = try {
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_ALLOW_UNSAFE_IMPLICIT_INTENT
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            PendingIntent.getBroadcast(appContext, 0, intent, flags)
+        } catch (_: IllegalArgumentException) {
+            PendingIntent.getBroadcast(
+                appContext,
+                0,
+                intent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+        }
+        AppLogger.log("Requesting USB Host permission for ${dev.deviceName} (VID=0x${String.format("%04X", dev.vendorId)} PID=0x${String.format("%04X", dev.productId)})...")
+        manager.requestPermission(dev, pendingIntent)
+        return deferred.await()
+    }
+
+    /**
+     * Original C#: `PhoneNotifierViewModel.WaitForArrival()` in `ViewModels/PhoneNotifierViewModel.cs`
+     * Waits for a Lumia device to attach after a mode switch or reboot, automatically requesting permission if needed.
+     */
+    suspend fun waitForArrival(timeoutMs: Long = 20000L): UsbDeviceSummary? {
+        AppLogger.log("Waiting for phone to connect...")
+        val deferred = CompletableDeferred<UsbDeviceSummary>()
+        pendingArrivalDeferred = deferred
+        return try {
+            kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
+                val arrived = deferred.await()
+                if (!arrived.hasPermission) {
+                    requestPermission(arrived.deviceName)
+                }
+                refreshDevices().find { it.deviceName == arrived.deviceName } ?: arrived
+            }
+        } finally {
+            pendingArrivalDeferred = null
+        }
+    }
+
+    /**
+     * Opens the `UsbDevice` and claims the interface containing bulk IN and bulk OUT endpoints.
+     * Original C#: `USBDevice.InitializeInterfaces()` in `WinUSBNet/USBDevice.cs`:
+     * Finds the first IN pipe (`pipesInfo[k].PipeId & 0x80`) and first OUT pipe (`!(pipesInfo[k].PipeId & 0x80)`).
+     *
+     * Note on Normal / Label mode composite USB interfaces (`PhoneNotifierViewModel.cs` lines 225-295):
+     * - For Label mode (`PID_0660`, `PID_0713`, `PID_0A01`), `PhoneNotifierViewModel.cs` explicitly checks `&MI_04` (Interface ID 4).
+     * - For Normal mode (`PID_0661`, `PID_06FC`, `PID_0A00`), Windows matches by `OldCombiInterfaceGuid` / `NewCombiInterfaceGuid`
+     *   (with a comment noting `vid_045e & pid_0a00 & mi_03 = Lumia 950 XL normal mode`), and `WinUSBNet` opens only that single
+     *   Windows `DevicePath` interface.
+     * - TODO(UNVERIFIED): Because the exact `MI_xx` interface index mapped to `OldCombiInterfaceGuid` / `NewCombiInterfaceGuid`
+     *   on Android (which exposes the whole composite USB device rather than per-GUID Windows device paths) cannot be verified
+     *   from the C# source alone for all Lumia models, [interfaceId] allows the user to explicitly choose the USB interface
+     *   from the PROBE screen interface chooser.
+     */
+    fun openConnection(deviceName: String, interfaceId: Int? = null): AndroidUsbConnection {
+        val manager = usbManager
+            ?: throw WPinternalsException("USB Host unavailable", "UsbManager system service is not available on this device.")
+        val dev = manager.deviceList?.get(deviceName)
+            ?: throw WPinternalsException("USB Device not found", "Device $deviceName is no longer connected.")
+        if (!manager.hasPermission(dev)) {
+            throw WPinternalsException("USB Permission denied", "Grant USB permission for $deviceName first.")
+        }
+
+        var targetInterface: UsbInterface? = null
+        var inEp: UsbEndpoint? = null
+        var outEp: UsbEndpoint? = null
+
+        // 1. If an explicit interfaceId was chosen in the UI (or MI_04 in Label mode), try that interface first
+        val preferredInterfaceId: Int? = interfaceId ?: when (dev.productId) {
+            0x0660, 0x0713, 0x0A01 -> 4 // Verified in PhoneNotifierViewModel.cs: "&PID_0660&MI_04", "&PID_0713&MI_04", "&PID_0A01&MI_04"
+            else -> null
+        }
+
+        if (preferredInterfaceId != null) {
+            for (i in 0 until dev.interfaceCount) {
+                val iface = dev.getInterface(i)
+                if (iface.id == preferredInterfaceId) {
+                    var candidateIn: UsbEndpoint? = null
+                    var candidateOut: UsbEndpoint? = null
+                    for (k in 0 until iface.endpointCount) {
+                        val ep = iface.getEndpoint(k)
+                        if (ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK) {
+                            if (ep.direction == UsbConstants.USB_DIR_IN && candidateIn == null) {
+                                candidateIn = ep
+                            } else if (ep.direction == UsbConstants.USB_DIR_OUT && candidateOut == null) {
+                                candidateOut = ep
+                            }
+                        }
+                    }
+                    // Fallback to any IN/OUT on the chosen interface if not marked bulk
+                    if (candidateOut == null) {
+                        for (k in 0 until iface.endpointCount) {
+                            val ep = iface.getEndpoint(k)
+                            if (ep.direction == UsbConstants.USB_DIR_IN && candidateIn == null) {
+                                candidateIn = ep
+                            } else if (ep.direction == UsbConstants.USB_DIR_OUT && candidateOut == null) {
+                                candidateOut = ep
+                            }
+                        }
+                    }
+                    if (candidateOut != null) {
+                        targetInterface = iface
+                        inEp = candidateIn ?: iface.getEndpoint(0)
+                        outEp = candidateOut
+                    }
+                    break
+                }
+            }
+            if (interfaceId != null && (targetInterface == null || outEp == null)) {
+                throw WPinternalsException(
+                    "Invalid USB interface!",
+                    "Selected USB interface #$interfaceId on ${dev.deviceName} does not have an OUT endpoint."
+                )
+            }
+        }
+
+        // 2. Otherwise iterate interfaces in order and pick first bulk IN and first bulk OUT (USBDevice.InitializeInterfaces)
+        if (targetInterface == null) {
+            for (i in 0 until dev.interfaceCount) {
+                val iface = dev.getInterface(i)
+                var candidateIn: UsbEndpoint? = null
+                var candidateOut: UsbEndpoint? = null
+                for (k in 0 until iface.endpointCount) {
+                    val ep = iface.getEndpoint(k)
+                    if (ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK) {
+                        if (ep.direction == UsbConstants.USB_DIR_IN && candidateIn == null) {
+                            candidateIn = ep
+                        } else if (ep.direction == UsbConstants.USB_DIR_OUT && candidateOut == null) {
+                            candidateOut = ep
+                        }
+                    }
+                }
+                if (candidateIn != null && candidateOut != null) {
+                    targetInterface = iface
+                    inEp = candidateIn
+                    outEp = candidateOut
+                    break
+                }
+            }
+        }
+
+        // Fallback: any IN and OUT endpoint on the same interface if bulk wasn't matched
+        if (targetInterface == null) {
+            for (i in 0 until dev.interfaceCount) {
+                val iface = dev.getInterface(i)
+                var candidateIn: UsbEndpoint? = null
+                var candidateOut: UsbEndpoint? = null
+                for (k in 0 until iface.endpointCount) {
+                    val ep = iface.getEndpoint(k)
+                    if (ep.direction == UsbConstants.USB_DIR_IN && candidateIn == null) {
+                        candidateIn = ep
+                    } else if (ep.direction == UsbConstants.USB_DIR_OUT && candidateOut == null) {
+                        candidateOut = ep
+                    }
+                }
+                if (candidateIn != null && candidateOut != null) {
+                    targetInterface = iface
+                    inEp = candidateIn
+                    outEp = candidateOut
+                    break
+                }
+            }
+        }
+
+        if (targetInterface == null || inEp == null || outEp == null) {
+            throw WPinternalsException(
+                "Invalid USB device!",
+                "No USB interface with both IN and OUT endpoints found on ${dev.deviceName}."
+            )
+        }
+
+        val conn = manager.openDevice(dev)
+            ?: throw WPinternalsException("Failed to open device.", "UsbManager.openDevice returned null for ${dev.deviceName}.")
+
+        if (!conn.claimInterface(targetInterface, true)) {
+            conn.close()
+            throw WPinternalsException(
+                "Failed to claim interface.",
+                "Could not claim interface #${targetInterface.id} on ${dev.deviceName}."
+            )
+        }
+
+        return AndroidUsbConnection(
+            usbDevice = dev,
+            connection = conn,
+            claimedInterface = targetInterface,
+            inputEndpoint = inEp,
+            outputEndpoint = outEp
+        )
+    }
+
+    companion object {
+        const val ACTION_USB_PERMISSION = "com.example.lumiaffuflasher.USB_PERMISSION"
+    }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Lumia FFU Flasher",
+  "description": "Port of WPinternals (MIT) to flash stock signed Nokia Lumia 1020 .ffu firmware over USB OTG on Android.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

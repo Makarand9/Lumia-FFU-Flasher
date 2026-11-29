@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Nokia / Microsoft Lumia VIDs & PIDs from WPinternals PhoneNotifierViewModel.cs -->
+    <!-- VID 0x0421 = 1057 (Nokia), VID 0x045E = 1118 (Microsoft), VID 0x05C6 = 1478 (Qualcomm) -->
+
+    <!-- Lumia Flash / BootMgr / PhoneInfo UEFI modes -->
+    <usb-device vendor-id="1057" product-id="1646" /> <!-- 0x0421 : 0x066E (Lumia 1020 / WP8 UEFI Flash/BootMgr) -->
+    <usb-device vendor-id="1057" product-id="1812" /> <!-- 0x0421 : 0x0714 (Lumia 930 UEFI Flash/BootMgr) -->
+    <usb-device vendor-id="1057" product-id="1518" /> <!-- 0x0421 : 0x05EE (Early RX100) -->
+    <usb-device vendor-id="1118" product-id="2562" /> <!-- 0x045E : 0x0A02 (Lumia 950 UEFI Flash/BootMgr) -->
+
+    <!-- Lumia UFP / SimpleIO -->
+    <usb-device vendor-id="1118" product-id="1624" /> <!-- 0x045E : 0x0658 (UFP) -->
+    <usb-device vendor-id="1118" product-id="1578" /> <!-- 0x045E : 0x062A (SimpleIO) -->
+
+    <!-- Lumia Normal / Label modes -->
+    <usb-device vendor-id="1057" product-id="1632" /> <!-- 0x0421 : 0x0660 (Label mode) -->
+    <usb-device vendor-id="1057" product-id="1811" /> <!-- 0x0421 : 0x0713 (Spec B Label mode) -->
+    <usb-device vendor-id="1118" product-id="2561" /> <!-- 0x045E : 0x0A01 (Spec B 650 Label mode) -->
+    <usb-device vendor-id="1057" product-id="1633" /> <!-- 0x0421 : 0x0661 (Lumia 1020 Normal mode) -->
+    <usb-device vendor-id="1057" product-id="1788" /> <!-- 0x0421 : 0x06FC (Lumia 930 Normal mode) -->
+    <usb-device vendor-id="1118" product-id="2560" /> <!-- 0x045E : 0x0A00 (Lumia 950 XL Normal mode) -->
+
+    <!-- Qualcomm Emergency Download / Mass Storage / Charging -->
+    <usb-device vendor-id="1478" product-id="36872" /> <!-- 0x05C6 : 0x9008 (QHSUSB_DLOAD / ARMPRG) -->
+    <usb-device vendor-id="1478" product-id="36870" /> <!-- 0x05C6 : 0x9006 (Qualcomm 9006 Mass Storage) -->
+    <usb-device vendor-id="1478" product-id="61446" /> <!-- 0x05C6 : 0xF006 (Qualcomm Emergency Charging) -->
+</resources>

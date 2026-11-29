@@ -1,0 +1,657 @@
+ADD-ON SOURCE: SWITCH A RUNNING LUMIA (NORMAL MODE) INTO FLASH MODE
+===================================================================
+Source: WPinternals (github.com/ReneLergner/WPinternals), MIT license, (c) Rene Lergner. Unmodified excerpts.
+Purpose: port to Kotlin the code that tells a booted Lumia to reboot into Flash mode.
+
+WHAT THE PROTOCOL IS (read from the code below)
+- Normal/Label mode talks JSON-RPC over the phone's USB bulk pipes (NokiaCareSuiteModel).
+- Request = ASCII JSON: {"jsonrpc":"2.0","id":<n>,"method":"SetDeviceMode","params":{"DeviceMode":"Flash","ResetMethod":"HwReset","MessageVersion":0}}
+- The phone reboots, so no reply is awaited; the app then waits for the phone to re-appear in Flash mode.
+
+PART 1 of 4: Models/Lumia/NCSd/NokiaCareSuiteModel.cs (whole file)
+------------------------------------------------------------------
+﻿// Copyright (c) 2018, Rene Lergner - @Heathcliff74xda
+//
+// Permission is hereby granted, free of charge, to any person obtaining a
+// copy of this software and associated documentation files (the "Software"),
+// to deal in the Software without restriction, including without limitation
+// the rights to use, copy, modify, merge, publish, distribute, sublicense,
+// and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
+
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text.Json;
+using WPinternals.HelperClasses;
+
+namespace WPinternals.Models.Lumia.NCSd
+{
+    internal class NokiaCareSuiteModel : NokiaPhoneModel
+    {
+        private int MessageId = 0;
+
+        public NokiaCareSuiteModel(string DevicePath) : base(DevicePath)
+        {
+
+        }
+
+        private JsonElement? ExecuteJsonMethodAsJsonToken(string JsonMethod, Dictionary<string, object> Params, string ResultElement)
+        {
+            byte[] Buffer;
+            int Length;
+
+            lock (UsbLock)
+            {
+                const string jsonrpc = "2.0";
+                int id = MessageId++;
+                string method = JsonMethod;
+                Dictionary<string, object> @params = [];
+                if (Params != null)
+                {
+                    foreach (KeyValuePair<string, object> Param in Params)
+                    {
+                        if (Param.Value is byte[] v)
+                        {
+                            @params.Add(Param.Key, v.Select(b => (int)b).ToArray()); // convert to int-array
+                        }
+                        else
+                        {
+                            @params.Add(Param.Key, Param.Value);
+                        }
+                    }
+                }
+                @params.Add("MessageVersion", 0);
+                string Request = JsonSerializer.Serialize(new
+                {
+                    jsonrpc,
+                    id,
+                    method,
+                    @params
+                });
+                Device.OutputPipe.Write(System.Text.Encoding.ASCII.GetBytes(Request));
+
+                Buffer = new byte[0x10000];
+                Length = Device.InputPipe.Read(Buffer);
+            }
+
+            string ResultString = System.Text.Encoding.ASCII.GetString(Buffer, 0, Length);
+            JsonDocument ResultMessage = JsonDocument.Parse(ResultString);
+
+            try
+            {
+                bool result = ResultMessage.RootElement.TryGetProperty("result", out JsonElement ResultToken);
+                if (!result || ResultElement == null)
+                {
+                    return null;
+                }
+
+                return ResultToken.GetProperty(ResultElement);
+            }
+            catch (Exception ex)
+            {
+                LogFile.Log("An unexpected error happened", LogType.FileAndConsole);
+                LogFile.Log(ex.GetType().ToString(), LogType.FileAndConsole);
+                LogFile.Log(ex.Message, LogType.FileAndConsole);
+                LogFile.Log(ex.StackTrace, LogType.FileAndConsole);
+
+                return null;
+            }
+        }
+
+        public void ExecuteJsonMethod(string JsonMethod, Dictionary<string, object> Params)
+        {
+            _ = ExecuteJsonMethodAsJsonToken(JsonMethod, Params, null);
+        }
+
+        public string ExecuteJsonMethodAsString(string JsonMethod, Dictionary<string, object> Params, string ResultElement)
+        {
+            JsonElement? Token = ExecuteJsonMethodAsJsonToken(JsonMethod, Params, ResultElement);
+            if (Token == null)
+            {
+                return null;
+            }
+
+            return Token.Value.GetString();
+        }
+
+        public string ExecuteJsonMethodAsString(string JsonMethod, string ResultElement)
+        {
+            JsonElement? Token = ExecuteJsonMethodAsJsonToken(JsonMethod, null, ResultElement);
+            if (Token == null)
+            {
+                return null;
+            }
+
+            return Token.Value.GetString();
+        }
+
+        public int ExecuteJsonMethodAsInteger(string JsonMethod, Dictionary<string, object> Params, string ResultElement)
+        {
+            JsonElement? Token = ExecuteJsonMethodAsJsonToken(JsonMethod, Params, ResultElement);
+            if (Token == null)
+            {
+                return 0;
+            }
+
+            return Token.Value.GetInt32();
+        }
+
+        public int ExecuteJsonMethodAsInteger(string JsonMethod, string ResultElement)
+        {
+            JsonElement? Token = ExecuteJsonMethodAsJsonToken(JsonMethod, null, ResultElement);
+            if (Token == null)
+            {
+                return 0;
+            }
+
+            return Token.Value.GetInt32();
+        }
+
+        public byte[] ExecuteJsonMethodAsBytes(string JsonMethod, Dictionary<string, object> Params, string ResultElement)
+        {
+            JsonElement? Token = ExecuteJsonMethodAsJsonToken(JsonMethod, Params, ResultElement);
+            if (Token == null)
+            {
+                return null;
+            }
+
+            return Token.Value.EnumerateArray().Select(x => x.GetByte()).ToArray();
+        }
+
+        public byte[] ExecuteJsonMethodAsBytes(string JsonMethod, string ResultElement)
+        {
+            JsonElement? Token = ExecuteJsonMethodAsJsonToken(JsonMethod, null, ResultElement);
+            if (Token == null)
+            {
+                return null;
+            }
+
+            return Token.Value.EnumerateArray().Select(x => x.GetByte()).ToArray();
+        }
+
+        public bool? ExecuteJsonMethodAsBoolean(string JsonMethod, string ResultElement)
+        {
+            JsonElement? Token = ExecuteJsonMethodAsJsonToken(JsonMethod, null, ResultElement);
+            if (Token == null)
+            {
+                return null;
+            }
+
+            if (Token.Value.ValueKind == JsonValueKind.String)
+            {
+                return Token.Value.GetString().Equals("true", StringComparison.InvariantCultureIgnoreCase);
+            }
+
+            return Token.Value.GetBoolean();
+        }
+
+        public void ExecuteJsonMethodAsync(string JsonMethod, Dictionary<string, object> Params)
+        {
+            lock (UsbLock)
+            {
+                const string jsonrpc = "2.0";
+                int id = MessageId++;
+                string method = JsonMethod;
+                Dictionary<string, object> @params = [];
+                if (Params != null)
+                {
+                    foreach (KeyValuePair<string, object> Param in Params)
+                    {
+                        if (Param.Value is byte[] v)
+                        {
+                            @params.Add(Param.Key, v.Select(b => (int)b).ToArray()); // convert to int-array
+                        }
+                        else
+                        {
+                            @params.Add(Param.Key, Param.Value);
+                        }
+                    }
+                }
+                @params.Add("MessageVersion", 0);
+                string Request = JsonSerializer.Serialize(new
+                {
+                    jsonrpc,
+                    id,
+                    method,
+                    @params
+                });
+
+                byte[] OutBuffer = System.Text.Encoding.ASCII.GetBytes(Request);
+                Device.OutputPipe.BeginWrite(OutBuffer, 0, OutBuffer.Length, (AsyncResultWrite) => Device.OutputPipe.EndWrite(AsyncResultWrite), null);
+            }
+        }
+
+        public void ExecuteJsonMethodAsync(string JsonMethod)
+        {
+            ExecuteJsonMethod(JsonMethod, null);
+        }
+
+        public delegate void JsonMethodCallbackString(object State, string Result);
+
+        public void ExecuteJsonMethodAsStringAsync(string JsonMethod, Dictionary<string, object> Params, string ResultElement, object State, JsonMethodCallbackString Callback)
+        {
+            ExecuteJsonMethodAsTokenAsync(JsonMethod, Params, ResultElement, State, (ReturnState, Token) => Callback(ReturnState, Token.Value.GetRawText()));
+        }
+
+        public void ExecuteJsonMethodAsStringAsync(string JsonMethod, string ResultElement, object State, JsonMethodCallbackString Callback)
+        {
+            ExecuteJsonMethodAsTokenAsync(JsonMethod, null, ResultElement, State, (ReturnState, Token) => Callback(ReturnState, Token.Value.GetRawText()));
+        }
+
+        public delegate void JsonMethodCallbackBoolean(object State, bool Result);
+
+        public void ExecuteJsonMethodAsBooleanAsync(string JsonMethod, Dictionary<string, object> Params, string ResultElement, object State, JsonMethodCallbackBoolean Callback)
+        {
+            ExecuteJsonMethodAsTokenAsync(JsonMethod, Params, ResultElement, State, (ReturnState, Token) => Callback(ReturnState, Token.Value.GetBoolean()));
+        }
+
+        public void ExecuteJsonMethodAsBooleanAsync(string JsonMethod, string ResultElement, object State, JsonMethodCallbackBoolean Callback)
+        {
+            ExecuteJsonMethodAsTokenAsync(JsonMethod, null, ResultElement, State, (ReturnState, Token) => Callback(ReturnState, Token.Value.GetBoolean()));
+        }
+
+        public delegate void JsonMethodCallbackBytes(object State, byte[] Result);
+
+        public void ExecuteJsonMethodAsBytesAsync(string JsonMethod, Dictionary<string, object> Params, string ResultElement, object State, JsonMethodCallbackBytes Callback)
+        {
+            ExecuteJsonMethodAsTokenAsync(JsonMethod, Params, ResultElement, State, (ReturnState, Token) => Callback(ReturnState, Token.Value.EnumerateArray().Select(x => x.GetByte()).ToArray()));
+        }
+
+        public void ExecuteJsonMethodAsBytesAsync(string JsonMethod, string ResultElement, object State, JsonMethodCallbackBytes Callback)
+        {
+            ExecuteJsonMethodAsTokenAsync(JsonMethod, null, ResultElement, State, (ReturnState, Token) => Callback(ReturnState, Token.Value.EnumerateArray().Select(x => x.GetByte()).ToArray()));
+        }
+
+        public delegate void JsonMethodCallbackInteger(object State, int Result);
+
+        public void ExecuteJsonMethodAsIntegerAsync(string JsonMethod, Dictionary<string, object> Params, string ResultElement, object State, JsonMethodCallbackInteger Callback)
+        {
+            ExecuteJsonMethodAsTokenAsync(JsonMethod, Params, ResultElement, State, (ReturnState, Token) => Callback(ReturnState, Token.Value.GetInt32()));
+        }
+
+        public void ExecuteJsonMethodAsIntegerAsync(string JsonMethod, string ResultElement, object State, JsonMethodCallbackInteger Callback)
+        {
+            ExecuteJsonMethodAsTokenAsync(JsonMethod, null, ResultElement, State, (ReturnState, Token) => Callback(ReturnState, Token.Value.GetInt32()));
+        }
+
+        public delegate void JsonMethodCallbackToken(object State, JsonElement? Result);
+
+        public void ExecuteJsonMethodAsTokenAsync(string JsonMethod, Dictionary<string, object> Params, string ResultElement, object State, JsonMethodCallbackToken Callback)
+        {
+            byte[] Buffer;
+            int Length;
+
+            lock (UsbLock)
+            {
+                const string jsonrpc = "2.0";
+                int id = MessageId++;
+                string method = JsonMethod;
+                Dictionary<string, object> @params = [];
+                if (Params != null)
+                {
+                    foreach (KeyValuePair<string, object> Param in Params)
+                    {
+                        if (Param.Value is byte[] v)
+                        {
+                            @params.Add(Param.Key, v.Select(b => (int)b).ToArray()); // convert to int-array
+                        }
+                        else
+                        {
+                            @params.Add(Param.Key, Param.Value);
+                        }
+                    }
+                }
+                @params.Add("MessageVersion", 0);
+                string Request = JsonSerializer.Serialize(new
+                {
+                    jsonrpc,
+                    id,
+                    method,
+                    @params
+                });
+
+                byte[] OutBuffer = System.Text.Encoding.ASCII.GetBytes(Request);
+                Device.OutputPipe.BeginWrite(OutBuffer, 0, OutBuffer.Length, (AsyncResultWrite) =>
+                {
+                    Device.OutputPipe.EndWrite(AsyncResultWrite);
+                    Buffer = new byte[0x10000];
+                    Device.InputPipe.BeginRead(Buffer, 0, 0x10000, (AsyncResultRead) =>
+                    {
+                        Length = Device.InputPipe.EndRead(AsyncResultRead);
+
+                        JsonDocument ResultMessage = JsonDocument.Parse(System.Text.Encoding.ASCII.GetString(Buffer, 0, Length));
+
+                        JsonElement? ResultToken = ResultMessage.RootElement.GetProperty("result");
+                        if (ResultToken == null || ResultElement == null)
+                        {
+                            Callback(AsyncResultRead.AsyncState, null);
+                        }
+
+                        Callback(AsyncResultRead.AsyncState, ResultToken.Value.GetProperty(ResultElement));
+                    }, AsyncResultWrite.AsyncState);
+                }, State);
+            }
+        }
+
+        public void ExecuteJsonMethodAsTokenAsync(string JsonMethod, string ResultElement, object State, JsonMethodCallbackToken Callback)
+        {
+            ExecuteJsonMethodAsTokenAsync(JsonMethod, null, ResultElement, State, Callback);
+        }
+    }
+}
+
+
+PART 2 of 4: ViewModels/SwitchModeViewModel.cs lines 268-352 (where SetDeviceMode is sent)
+---------------------------------------------------------------------------------------
+                        default:
+                            return;
+                    }
+                    break;
+                case PhoneInterfaces.Lumia_Normal:
+                case PhoneInterfaces.Lumia_Label:
+                    string DeviceMode;
+
+                    switch (TargetMode)
+                    {
+                        case PhoneInterfaces.Lumia_Normal:
+                            DeviceMode = "Normal";
+                            IsSwitchingInterface = true;
+                            ModeSwitchProgressWrapper("Rebooting phone to Normal mode...", null);
+                            LogFile.Log("Rebooting phone to Normal mode", LogType.FileAndConsole);
+                            break;
+                        case PhoneInterfaces.Lumia_Bootloader:
+                            DeviceMode = "Normal";
+                            IsSwitchingInterface = true;
+                            ModeSwitchProgressWrapper("Rebooting phone to Bootloader mode...", null);
+                            LogFile.Log("Rebooting phone to Bootloader mode", LogType.FileAndConsole);
+                            break;
+                        case PhoneInterfaces.Lumia_Flash:
+                            DeviceMode = "Flash";
+                            IsSwitchingInterface = true;
+                            ModeSwitchProgressWrapper("Rebooting phone to Flash mode...", null);
+                            LogFile.Log("Rebooting phone to Flash mode", LogType.FileAndConsole);
+                            break;
+                        case PhoneInterfaces.Lumia_Label:
+                            DeviceMode = "Flash";
+                            IsSwitchingInterface = true;
+                            ModeSwitchProgressWrapper("First rebooting phone to Flash mode...", null);
+                            LogFile.Log("First rebooting phone to Flash mode (then attempt Label mode)", LogType.FileAndConsole);
+                            break;
+                        case PhoneInterfaces.Lumia_MassStorage:
+                            DeviceMode = "Flash";
+                            IsSwitchingInterface = true;
+                            ModeSwitchProgressWrapper("First rebooting phone to Flash mode...", null);
+                            LogFile.Log("First rebooting phone to Flash mode (then attempt Mass Storage mode)", LogType.FileAndConsole);
+                            break;
+                        case PhoneInterfaces.Qualcomm_Download: // Only available in new Lumia's
+                            DeviceMode = "Flash";
+                            IsSwitchingInterface = true;
+                            ModeSwitchProgressWrapper("First rebooting phone to Flash mode...", null);
+                            LogFile.Log("First rebooting phone to Flash mode (then attempt Qualcomm Download mode", LogType.FileAndConsole);
+                            break;
+                        default:
+                            return;
+                    }
+
+                    Dictionary<string, object> Params = new()
+                    {
+                        {
+                            "DeviceMode",
+                            DeviceMode
+                        },
+                        {
+                            "ResetMethod",
+                            "HwReset"
+                        }
+                    };
+                    try
+                    {
+                        ((NokiaCareSuiteModel)PhoneNotifier.CurrentModel).ExecuteJsonMethodAsync("SetDeviceMode", Params);
+                        PhoneNotifier.NewDeviceArrived += NewDeviceArrived;
+                    }
+                    catch (Exception Ex)
+                    {
+                        LogFile.LogException(Ex);
+                        ModeSwitchErrorWrapper("Failed to switch to Qualcomm Download mode");
+                        IsSwitchingInterface = false;
+                    }
+                    break;
+                case PhoneInterfaces.Lumia_Flash:
+                    IsSwitchingInterface = true;
+                    switch (TargetMode)
+                    {
+                        case null:
+                            ((LumiaFlashAppModel)PhoneNotifier.CurrentModel).Shutdown();
+                            ModeSwitchProgressWrapper("Please disconnect your device. Waiting...", null);
+                            LogFile.Log("Please disconnect your device. Waiting...", LogType.FileAndConsole);
+                            new Thread(() =>
+                            {
+                                PhoneNotifier.WaitForRemoval().Wait();
+                                ModeSwitchSuccessWrapper();
+
+
+PART 3 of 4: ViewModels/PhoneNotifierViewModel.cs lines 195-330 (how Label/Normal mode phones are recognised)
+----------------------------------------------------------------------------------------------------------
+                if (e.DevicePath == CurrentDevicePath)
+                {
+                    return;
+                }
+
+                if (e.DevicePath.Contains("VID_0421&", StringComparison.OrdinalIgnoreCase) ||
+                    e.DevicePath.Contains("VID_045E&", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (e.DevicePath.Contains("&PID_0658", StringComparison.OrdinalIgnoreCase))
+                    {
+                        CurrentModel = new UnifiedFlashingPlatformModel(e.DevicePath);
+
+                        CurrentInterface = PhoneInterfaces.UFP;
+                        CurrentDevicePath = e.DevicePath;
+                        LogFile.Log("Found device on interface: " + ((USBNotifier)sender).Guid.ToString(), LogType.FileOnly);
+                        LogFile.Log("Device path: " + e.DevicePath, LogType.FileOnly);
+                        LogFile.Log("Connected device: Lumia", LogType.FileAndConsole);
+                        LogFile.Log("Mode: UFP", LogType.FileAndConsole);
+                        NewDeviceArrived(new ArrivalEventArgs((PhoneInterfaces)CurrentInterface, CurrentModel));
+                    }
+                    else if (e.DevicePath.Contains("&PID_062A", StringComparison.OrdinalIgnoreCase))
+                    {
+                        CurrentModel = new SimpleIOModel(e.DevicePath);
+
+                        CurrentInterface = PhoneInterfaces.SimpleIO;
+                        CurrentDevicePath = e.DevicePath;
+                        LogFile.Log("Found device on interface: " + ((USBNotifier)sender).Guid.ToString(), LogType.FileOnly);
+                        LogFile.Log("Device path: " + e.DevicePath, LogType.FileOnly);
+                        LogFile.Log("Connected device: Lumia", LogType.FileAndConsole);
+                        LogFile.Log("Mode: SimpleIO", LogType.FileAndConsole);
+                        NewDeviceArrived(new ArrivalEventArgs((PhoneInterfaces)CurrentInterface, CurrentModel));
+                    }
+                    else if (e.DevicePath.Contains("&PID_0660&MI_04", StringComparison.OrdinalIgnoreCase) ||
+                        e.DevicePath.Contains("&PID_0713&MI_04", StringComparison.OrdinalIgnoreCase) || // for Spec B
+                        e.DevicePath.Contains("&PID_0A01&MI_04", StringComparison.OrdinalIgnoreCase)) // for Spec B (650)
+                    {
+                        CurrentInterface = PhoneInterfaces.Lumia_Label;
+                        CurrentDevicePath = e.DevicePath;
+                        CurrentModel = new NokiaCareSuiteModel(e.DevicePath);
+                        LogFile.Log("Found device on interface: " + ((USBNotifier)sender).Guid.ToString(), LogType.FileOnly);
+                        LogFile.Log("Device path: " + e.DevicePath, LogType.FileOnly);
+                        LogFile.Log("Connected device: Lumia", LogType.FileAndConsole);
+                        LogFile.Log("Mode: Label", LogType.FileAndConsole);
+                        NewDeviceArrived(new ArrivalEventArgs((PhoneInterfaces)CurrentInterface, CurrentModel));
+                    }
+                    else if (e.DevicePath.Contains("&PID_0661", StringComparison.OrdinalIgnoreCase) ||
+                             e.DevicePath.Contains("&PID_06FC", StringComparison.OrdinalIgnoreCase) || // VID_0421&PID_06FC is for Lumia 930
+                             e.DevicePath.Contains("&PID_0A00", StringComparison.OrdinalIgnoreCase))   // vid_045e & pid_0a00 & mi_03 = Lumia 950 XL normal mode
+                    {
+                        if (((USBNotifier)sender).Guid == OldCombiInterfaceGuid)
+                        {
+                            NewInterfaceWaitHandle.Reset();
+                            if (USBDevice.GetDevices(NewCombiInterfaceGuid).Length > 0)
+                            {
+                                return;
+                            }
+                            else
+                            {
+                                // Old combi-interface was detected, but new combi-interface was not detected.
+                                // This could mean 2 things:
+                                // - It is a WP80 phone, which has only this old combi-interface to talk to.
+                                // - It is a WP81 / W10M phone, which has an unresponsive old combi-interface and we need to wait for the new combi-interface to arrive.
+                                // We will wait maximum 1 sec for the new interface. If it doesn't arrive we will start talking on this old interface.
+                                // We will start a new thread, because if this thread is blocked, no new devices will arrive.
+                                string DevicePath = e.DevicePath;
+                                ThreadPool.QueueUserWorkItem(s =>
+                                {
+                                    if (!NewInterfaceWaitHandle.WaitOne(1000))
+                                    {
+                                        // Waithandle not set.
+                                        // So new interface did not arrive.
+                                        // So we assume we need to talk to this old interface.
+
+                                        CurrentInterface = PhoneInterfaces.Lumia_Normal;
+                                        CurrentDevicePath = e.DevicePath;
+                                        CurrentModel = new NokiaCareSuiteModel(DevicePath);
+                                        LogFile.Log("Found device on interface: " + ((USBNotifier)sender).Guid.ToString(), LogType.FileOnly);
+                                        LogFile.Log("Device path: " + e.DevicePath, LogType.FileOnly);
+                                        LogFile.Log("Connected device: Lumia", LogType.FileAndConsole);
+                                        LogFile.Log("Mode: Normal", LogType.FileAndConsole);
+                                        NewDeviceArrived(new ArrivalEventArgs((PhoneInterfaces)CurrentInterface, CurrentModel));
+                                    }
+                                });
+                            }
+                        }
+                        else
+                        {
+                            NewInterfaceWaitHandle.Set();
+
+                            CurrentInterface = PhoneInterfaces.Lumia_Normal;
+                            CurrentDevicePath = e.DevicePath;
+                            CurrentModel = new NokiaCareSuiteModel(e.DevicePath);
+                            LogFile.Log("Found device on interface: " + ((USBNotifier)sender).Guid.ToString(), LogType.FileOnly);
+                            LogFile.Log("Device path: " + e.DevicePath, LogType.FileOnly);
+                            LogFile.Log("Connected device: Lumia", LogType.FileAndConsole);
+                            LogFile.Log("Mode: Normal", LogType.FileAndConsole);
+                            NewDeviceArrived(new ArrivalEventArgs((PhoneInterfaces)CurrentInterface, CurrentModel));
+                        }
+                    }
+                    else if (e.DevicePath.Contains("&PID_066E", StringComparison.OrdinalIgnoreCase) ||
+                             e.DevicePath.Contains("&PID_0714", StringComparison.OrdinalIgnoreCase) || // VID_0421&PID_0714 is for Lumia 930
+                             e.DevicePath.Contains("&PID_0A02", StringComparison.OrdinalIgnoreCase) || // VID_045E&PID_0A02 is for Lumia 950
+                             e.DevicePath.Contains("&PID_05EE", StringComparison.OrdinalIgnoreCase))   // VID_0421&PID_05EE is for early RX100
+                    {
+                        FlashAppType type = FlashAppType.FlashApp;
+                        NokiaUEFIModel tmpModel = new(e.DevicePath);
+                        try
+                        {
+                            type = tmpModel.GetFlashAppType();
+                            LogFile.Log("Flash App Type: " + type.ToString(), LogType.FileOnly);
+                        }
+                        catch (Exception ex)
+                        {
+                            LogFile.Log("An unexpected error happened", LogType.FileAndConsole);
+                            LogFile.Log(ex.GetType().ToString(), LogType.FileAndConsole);
+                            LogFile.Log(ex.Message, LogType.FileAndConsole);
+                            LogFile.Log(ex.StackTrace, LogType.FileAndConsole);
+
+                            LogFile.Log("Flash App Type could not be determined, assuming " + type.ToString(), LogType.FileOnly);
+                        }
+                        tmpModel.Dispose();
+
+                        switch (type)
+                        {
+                            case FlashAppType.BootManager:
+                                {
+                                    CurrentModel = new LumiaBootManagerAppModel(e.DevicePath);
+                                    ((NokiaUEFIModel)CurrentModel).InterfaceChanged += InterfaceChanged;
+
+                                    CurrentInterface = PhoneInterfaces.Lumia_Bootloader;
+                                    CurrentDevicePath = e.DevicePath;
+                                    LogFile.Log("Found device on interface: " + ((USBNotifier)sender).Guid.ToString(), LogType.FileOnly);
+                                    LogFile.Log("Device path: " + e.DevicePath, LogType.FileOnly);
+                                    LogFile.Log("Connected device: Lumia", LogType.FileAndConsole);
+                                    LogFile.Log("Mode: Bootloader", LogType.FileAndConsole);
+                                    NewDeviceArrived(new ArrivalEventArgs((PhoneInterfaces)CurrentInterface, CurrentModel));
+
+
+PART 4 of 4: WinUSBNet/USBDevice.cs lines 120-190 (which pipes the original uses)
+---------------------------------------------------------------------------------
+        /// <param name="devicePathName">Device path name of the USB device to create</param>
+        public USBDevice(string devicePathName)
+        {
+            try
+            {
+                Descriptor = GetDeviceDescriptor(devicePathName);
+            }
+            catch // (Exception Ex)
+            {
+                //WPinternals.LogFile.LogException(Ex);
+            }
+            InternalDevice = new API.WinUSBDevice();
+            try
+            {
+                InternalDevice.OpenDevice(devicePathName);
+                InitializeInterfaces();
+            }
+            catch (API.APIException e)
+            {
+                InternalDevice.Dispose();
+                throw new USBException("Failed to open device.", e);
+            }
+        }
+
+        internal API.WinUSBDevice InternalDevice { get; } = null;
+
+        private void InitializeInterfaces()
+        {
+            int numInterfaces = InternalDevice.InterfaceCount;
+
+            List<USBPipe> allPipes = [];
+            InputPipe = null;
+            OutputPipe = null;
+
+            USBInterface[] interfaces = new USBInterface[numInterfaces];
+            // UsbEndpoint
+            for (int i = 0; i < numInterfaces; i++)
+            {
+                InternalDevice.GetInterfaceInfo(i, out API.USB_INTERFACE_DESCRIPTOR descriptor, out API.WINUSB_PIPE_INFORMATION[] pipesInfo);
+                USBPipe[] interfacePipes = new USBPipe[pipesInfo.Length];
+                for(int k=0;k<pipesInfo.Length;k++)
+                {
+                    USBPipe pipe = new(this, pipesInfo[k]);
+                    interfacePipes[k] = pipe;
+                    allPipes.Add(pipe);
+                    if (Convert.ToBoolean(pipesInfo[k].PipeId & 0x80) && (InputPipe == null))
+                    {
+                        InputPipe = pipe;
+                    }
+
+                    if (!Convert.ToBoolean(pipesInfo[k].PipeId & 0x80) && (OutputPipe == null))
+                    {
+                        OutputPipe = pipe;
+                    }
+                }
+                // TODO:
+                //if (descriptor.iInterface != 0)
+                //    _wuDevice.GetStringDescriptor(descriptor.iInterface);
+                USBPipeCollection pipeCollection = new(interfacePipes);
+                interfaces[i] = new USBInterface(this, i, descriptor, pipeCollection);
+            }
+            Pipes = new USBPipeCollection([.. allPipes]);
+            Interfaces = new USBInterfaceCollection(interfaces);
+        }
+
+        private void CheckControlParams(int value, int index, byte[] buffer, int length)
+        {
+            if (value < ushort.MinValue || value > ushort.MaxValue)
+            {
+                throw new ArgumentOutOfRangeException(nameof(value), "Value parameter out of range.");
+            }
