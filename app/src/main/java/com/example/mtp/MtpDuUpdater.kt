@@ -22,7 +22,8 @@ import java.util.zip.ZipInputStream
 
 enum class CabPackageSourceType {
     DOCUMENT_URI,
-    ZIP_ENTRY
+    ZIP_ENTRY,
+    LOCAL_FILE
 }
 
 /**
@@ -805,9 +806,23 @@ class MtpDuUpdater(
         item: CabPackageItem,
         onLog: (String) -> Unit
     ): OpenedCabStream {
-        val uri = Uri.parse(item.uriString)
         return when (item.sourceType) {
+            CabPackageSourceType.LOCAL_FILE -> {
+                val localFile = File(item.uriString)
+                if (!localFile.exists() || !localFile.isFile) {
+                    throw IOException("Downloaded CAB file not found: ${item.displayName}")
+                }
+                val exactSize = localFile.length()
+                val fis = FileInputStream(localFile)
+                OpenedCabStream(
+                    inputStream = fis,
+                    exactSizeBytes = exactSize,
+                    cleanup = {}
+                )
+            }
+
             CabPackageSourceType.DOCUMENT_URI -> {
+                val uri = Uri.parse(item.uriString)
                 val pfd = appContext.contentResolver.openFileDescriptor(uri, "r")
                     ?: throw IOException("Could not open SAF document ${item.displayName}")
                 val statSize = pfd.statSize
@@ -826,6 +841,7 @@ class MtpDuUpdater(
             }
 
             CabPackageSourceType.ZIP_ENTRY -> {
+                val uri = Uri.parse(item.uriString)
                 val targetEntry = item.zipEntryName
                     ?: throw IOException("Missing ZIP entry name for ${item.displayName}")
                 val tempFile = File.createTempFile("lumia_cab_", ".tmp", appContext.cacheDir)
@@ -1051,6 +1067,26 @@ class MtpDuUpdater(
                 }
             } ?: throw IOException("Could not open selected ZIP package.")
             return results.sortedBy { it.displayName.lowercase() }
+        }
+
+        /**
+         * Scans a local app-private directory (e.g. `filesDir/cab_packs/<pack>/`) for downloaded
+         * `.cab` / `.spkg` packages and returns them sorted alphabetically for direct MTP pushing.
+         */
+        fun loadLocalDirectoryCabPackages(directory: File): List<CabPackageItem> {
+            if (!directory.exists() || !directory.isDirectory) return emptyList()
+            val files = directory.listFiles() ?: return emptyList()
+            return files
+                .filter { it.isFile && it.length() > 0L && isSupportedCabFilename(it.name) }
+                .sortedBy { it.name.lowercase() }
+                .map { file ->
+                    CabPackageItem(
+                        displayName = file.name,
+                        sizeBytes = file.length(),
+                        sourceType = CabPackageSourceType.LOCAL_FILE,
+                        uriString = file.absolutePath
+                    )
+                }
         }
 
         fun isSupportedCabFilename(name: String): Boolean {

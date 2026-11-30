@@ -3,9 +3,16 @@ package com.example.ui
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
+import com.example.mtp.CabBuildOption
+import com.example.mtp.CabDownloadFilter
+import com.example.mtp.CabDownloadProgress
+import com.example.mtp.CabDownloadResult
+import com.example.mtp.CabPackDownloader
 import com.example.mtp.CabPackageItem
+import com.example.mtp.CabPackageSourceType
 import com.example.mtp.CabPushProgress
 import com.example.mtp.CabUpdateResult
+import com.example.mtp.DownloadedCabPackInfo
 import com.example.mtp.MtpDuScanner
 import com.example.mtp.MtpDuUpdater
 import com.example.mtp.MtpScanSummary
@@ -23,6 +30,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
+private val defaultBuildOptions: List<CabBuildOption> =
+    CabPackDownloader.buildOptionsFromFileNames(CabPackDownloader.DEFAULT_KNOWN_BUILD_FILES)
+
 data class CabProbeUiState(
     val isScanning: Boolean = false,
     val isCleaning: Boolean = false,
@@ -34,13 +44,28 @@ data class CabProbeUiState(
     val pushProgress: CabPushProgress? = null,
     val lastSummary: MtpScanSummary? = null,
     val lastUpdateResult: CabUpdateResult? = null,
-    val logLines: List<String> = emptyList()
+    val logLines: List<String> = emptyList(),
+    // Universal Online CAB Pack Downloader state
+    val availableBuilds: List<CabBuildOption> = defaultBuildOptions,
+    val isLoadingBuilds: Boolean = false,
+    val buildsLoadedFromGithub: Boolean = false,
+    val selectedBuild: CabBuildOption = defaultBuildOptions.first(),
+    val selectedResolution: String = "All",
+    val selectedSoc: String = "All",
+    val selectedLanguages: Set<String> = setOf("en-us"),
+    val isDownloadingPack: Boolean = false,
+    val downloadProgress: CabDownloadProgress? = null,
+    val lastDownloadResult: CabDownloadResult? = null,
+    val downloadedPacks: List<DownloadedCabPackInfo> = emptyList()
 ) {
     val isBusy: Boolean
-        get() = isScanning || isCleaning || isPushing
+        get() = isScanning || isCleaning || isPushing || isDownloadingPack
 
     val totalSelectedBytes: Long
         get() = selectedPackages.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+
+    val totalDownloadedPacksBytes: Long
+        get() = downloadedPacks.sumOf { it.totalBytes }
 
     val fullLogText: String
         get() = logLines.joinToString(separator = "\n")
@@ -52,7 +77,8 @@ data class CabProbeUiState(
  * 1. Read-Only MTP 1.1 Device Service Probe via [MtpDuScanner]
  * 2. Clean Staging (`0x9412`) via [MtpDuUpdater]
  * 3. Streaming `.cab`/`.spkg` push (`0x9413` with USB ZLP rule) + Start Update (`0x9411`)
- *    from SAF Folder, Multiple Files, or `.zip` packages.
+ *    from SAF Folder, Multiple Files, `.zip` packages, or Universal Online CAB Packs.
+ * 4. Universal Online CAB Pack Downloader via [CabPackDownloader] (`fadilfadz01/Universal_Updater`).
  */
 class CabProbeStateHolder(
     private val application: Application,
@@ -77,6 +103,183 @@ class CabProbeStateHolder(
             usbTransport.requestPermission(device.deviceName)
         }
     )
+
+    private val packDownloader = CabPackDownloader()
+
+    init {
+        refreshDownloadedPacks()
+        fetchOnlineBuilds(silent = true)
+    }
+
+    /**
+     * Queries GitHub (`fadilfadz01/Universal_Updater`) for available W10M build lists,
+     * falling back gracefully to built-in known builds if offline or rate-limited.
+     */
+    fun fetchOnlineBuilds(silent: Boolean = false) {
+        if (_uiState.value.isLoadingBuilds || _uiState.value.isDownloadingPack) return
+        _uiState.value = _uiState.value.copy(isLoadingBuilds = true)
+        scope.launch {
+            val (builds, fromGithub) = withContext(Dispatchers.IO) {
+                packDownloader.fetchAvailableBuilds { msg ->
+                    if (!silent) appendLogBlock(msg) else AppLogger.log("[CAB-DL] $msg")
+                }
+            }
+            val currentBuildId = _uiState.value.selectedBuild.buildId
+            val nextSelected = builds.firstOrNull { it.buildId == currentBuildId } ?: builds.first()
+            _uiState.value = _uiState.value.copy(
+                availableBuilds = builds,
+                selectedBuild = nextSelected,
+                isLoadingBuilds = false,
+                buildsLoadedFromGithub = fromGithub
+            )
+        }
+    }
+
+    fun selectBuild(build: CabBuildOption) {
+        if (_uiState.value.isDownloadingPack) return
+        _uiState.value = _uiState.value.copy(selectedBuild = build)
+    }
+
+    fun selectResolution(resolutionId: String) {
+        if (_uiState.value.isDownloadingPack) return
+        _uiState.value = _uiState.value.copy(selectedResolution = resolutionId)
+    }
+
+    fun selectSoc(socId: String) {
+        if (_uiState.value.isDownloadingPack) return
+        _uiState.value = _uiState.value.copy(selectedSoc = socId)
+    }
+
+    fun toggleLanguage(langCode: String) {
+        if (_uiState.value.isDownloadingPack) return
+        val normalized = langCode.lowercase(Locale.US)
+        val current = _uiState.value.selectedLanguages
+        val updated = if (normalized in current) {
+            // Keep at least one language selected so user doesn't accidentally clear all
+            if (current.size > 1) current - normalized else current
+        } else {
+            current + normalized
+        }
+        _uiState.value = _uiState.value.copy(selectedLanguages = updated)
+    }
+
+    /**
+     * Downloads the filtered CAB pack from Windows Update CDN into
+     * `filesDir/cab_packs/<build>_<res>_<soc>/`, skipping already-downloaded valid files,
+     * and auto-loads the resulting folder directly into [CabProbeUiState.selectedPackages].
+     */
+    fun startOnlinePackDownload() {
+        val current = _uiState.value
+        if (current.isBusy) return
+
+        val filter = CabDownloadFilter(
+            build = current.selectedBuild,
+            resolutionId = current.selectedResolution,
+            socId = current.selectedSoc,
+            languages = current.selectedLanguages
+        )
+
+        _uiState.value = current.copy(
+            isDownloadingPack = true,
+            lastDownloadResult = null,
+            packageError = null,
+            downloadProgress = CabDownloadProgress(
+                stageLabel = "Fetching ${filter.build.buildId} URL list from GitHub..."
+            ),
+            logLines = current.logLines + listOf(
+                "[${nowStamp()}] Starting Universal Online CAB Pack download: " +
+                    "Build=${filter.build.buildId}, Res=${filter.resolutionId}, SoC=${filter.socId}, " +
+                    "Langs=${filter.languages.sorted().joinToString(",")}"
+            )
+        )
+
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                packDownloader.downloadCabPack(
+                    baseFilesDir = application.filesDir,
+                    filter = filter,
+                    onLog = { msg -> appendLogBlock(msg) },
+                    onProgress = { prog ->
+                        _uiState.value = _uiState.value.copy(downloadProgress = prog)
+                    }
+                )
+            }
+            val packs = withContext(Dispatchers.IO) {
+                CabPackDownloader.listDownloadedPacks(application.filesDir)
+            }
+
+            _uiState.value = if (result.succeeded && result.packages.isNotEmpty()) {
+                _uiState.value.copy(
+                    isDownloadingPack = false,
+                    lastDownloadResult = result,
+                    downloadedPacks = packs,
+                    selectedPackages = result.packages,
+                    packageSourceLabel = "Online Pack (${filter.build.buildId} • ${filter.resolutionId} • ${filter.socId})",
+                    packageError = null,
+                    lastUpdateResult = null
+                )
+            } else {
+                _uiState.value.copy(
+                    isDownloadingPack = false,
+                    lastDownloadResult = result,
+                    downloadedPacks = packs
+                )
+            }
+        }
+    }
+
+    fun cancelOnlinePackDownload() {
+        if (_uiState.value.isDownloadingPack) {
+            packDownloader.cancel()
+            appendLogBlock("Download cancel requested — stopping cleanly...")
+        }
+    }
+
+    fun loadExistingDownloadedPack(pack: DownloadedCabPackInfo) {
+        if (_uiState.value.isBusy) return
+        scope.launch {
+            val items = withContext(Dispatchers.IO) {
+                MtpDuUpdater.loadLocalDirectoryCabPackages(pack.directory)
+            }
+            if (items.isNotEmpty()) {
+                appendLogBlock("Loaded saved CAB pack '${pack.folderName}': ${items.size} file(s) (${formatMb(pack.totalBytes)} MB)")
+                _uiState.value = _uiState.value.copy(
+                    selectedPackages = items,
+                    packageSourceLabel = "Saved Pack (${pack.folderName})",
+                    packageError = null,
+                    lastUpdateResult = null
+                )
+            }
+        }
+    }
+
+    fun deleteAllDownloadedPacks() {
+        if (_uiState.value.isBusy) return
+        scope.launch {
+            val deleted = withContext(Dispatchers.IO) {
+                CabPackDownloader.deleteAllDownloadedPacks(application.filesDir)
+            }
+            appendLogBlock("Deleted $deleted downloaded CAB pack folder(s) from app storage.")
+            val current = _uiState.value
+            val clearSelection = current.selectedPackages.any { it.sourceType == CabPackageSourceType.LOCAL_FILE }
+            _uiState.value = current.copy(
+                downloadedPacks = emptyList(),
+                lastDownloadResult = null,
+                downloadProgress = null,
+                selectedPackages = if (clearSelection) emptyList() else current.selectedPackages,
+                packageSourceLabel = if (clearSelection) null else current.packageSourceLabel
+            )
+        }
+    }
+
+    private fun refreshDownloadedPacks() {
+        scope.launch {
+            val packs = withContext(Dispatchers.IO) {
+                CabPackDownloader.listDownloadedPacks(application.filesDir)
+            }
+            _uiState.value = _uiState.value.copy(downloadedPacks = packs)
+        }
+    }
 
     /**
      * Step 1: Read-Only MTP 1.1 Device Service Probe (intact original scanner flow).

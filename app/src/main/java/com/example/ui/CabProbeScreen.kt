@@ -297,7 +297,15 @@ fun CabProbeScreen(
             }
         }
 
-        // 2. Package Pickers Card (Folder / Multiple Files / ZIP)
+        // 2. Download CAB Pack (Universal Online) Card
+        item {
+            CabPackDownloaderCard(
+                state = state,
+                cabProbeHolder = cabProbeHolder
+            )
+        }
+
+        // 3. Local Package Pickers Card (Folder / Multiple Files / ZIP) & Active Queue Preview
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = LumiaSurface),

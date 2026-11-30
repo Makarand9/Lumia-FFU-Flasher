@@ -24,7 +24,13 @@
     <string name="cab_probe_copied_notice">Copied to Clipboard</string>
     <string name="cab_probe_clear_btn">Clear</string>
     <string name="cab_probe_log_header">MTP 1.1 CAB UPDATER LOG</string>
-    <string name="cab_probe_log_placeholder">Connect a normally booted WP8.1/W10M Lumia (screen unlocked) via USB OTG.\n  1. Probe Device (Read-Only) — verify MtpDuDeviceService\n  2. Clean Staging (0x9412) — clear prior staged CABs\n  3. Pick Folder / .cab Files / .zip &amp; Push CABs (0x9413 + 0x9411)</string>
+    <string name="cab_probe_log_placeholder">Connect a normally booted WP8.1/W10M Lumia (screen unlocked) via USB OTG.\n  1. Probe Device (Read-Only) — verify MtpDuDeviceService\n  2. Clean Staging (0x9412) — clear prior staged CABs\n  3. Download Online CAB Pack or Pick Folder / .cab Files / .zip &amp; Push CABs (0x9413 + 0x9411)</string>
+    <string name="cab_online_title">Download CAB Pack (Universal Online)</string>
+    <string name="cab_online_badge">UNIVERSAL_UPDATER • WINDOWS UPDATE CDN</string>
+    <string name="cab_online_subtitle">Fetch official signed W10M CAB URL lists from GitHub (fadilfadz01/Universal_Updater), filter for any Lumia resolution, SoC, and languages, download directly from Microsoft Windows Update, and auto-load into the CAB Updater.</string>
+    <string name="cab_online_download_btn">Download CAB Pack</string>
+    <string name="cab_online_cancel_btn">Cancel Download</string>
+    <string name="cab_online_delete_packs_btn">Delete Downloaded Packs</string>
 
     <string name="cd_share_log">Share session log file</string>
     <string name="cd_usb_refresh">Scan connected USB OTG devices</string>
