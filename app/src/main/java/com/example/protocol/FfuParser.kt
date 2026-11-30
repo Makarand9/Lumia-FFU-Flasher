@@ -113,7 +113,8 @@ class FfuFile(
     val payloadSize: ULong,
     val totalSize: ULong,
     val gpt: GptTable,
-    val firmwareVersion: String?
+    val firmwareVersion: String?,
+    val platformIds: List<String> = if (platformId.isNotBlank()) listOf(platformId) else emptyList()
 ) {
     /**
      * Returns the combined FFU headers (`SecurityHeader + ImageHeader + StoreHeader`) sent by `SendFfuHeaderV1`.
@@ -338,8 +339,8 @@ class FfuFile(
             val shortStoreHeader = ByteArray(248)
             readFullyAt(channel, storeHeaderPos, shortStoreHeader)
 
-            val platformId = ByteOperations.readAsciiString(shortStoreHeader, 0x0C, 192)
-                .trimEnd('\u0000', ' ')
+            val platformIds = parsePlatformIdsFromStoreHeader(shortStoreHeader)
+            val platformId = platformIds.firstOrNull() ?: ""
             val writeDescriptorCount = ByteOperations.readInt32(shortStoreHeader, 208)
             val writeDescriptorLength = ByteOperations.readUInt32(shortStoreHeader, 212)
             val validateDescriptorLength = ByteOperations.readUInt32(shortStoreHeader, 220)
@@ -430,8 +431,22 @@ class FfuFile(
                 payloadSize = payloadSize,
                 totalSize = totalSize,
                 gpt = gpt,
-                firmwareVersion = fwVersion
+                firmwareVersion = fwVersion,
+                platformIds = platformIds
             )
+        }
+
+        /**
+         * Extracts all non-empty null-separated ASCII Platform ID strings from the 192-byte
+         * `PlatformId` field in the FFU `StoreHeader` (offsets `0x0C..0xCB`).
+         */
+        fun parsePlatformIdsFromStoreHeader(shortStoreHeader: ByteArray): List<String> {
+            if (shortStoreHeader.size < 0x0C + 192) return emptyList()
+            val raw = String(shortStoreHeader, 0x0C, 192, Charsets.US_ASCII)
+            return raw.split('\u0000')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
         }
     }
 }

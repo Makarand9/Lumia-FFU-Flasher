@@ -242,8 +242,8 @@ class QualcommSahara(
         AppLogger.log("Sending programmer: $programmerName ($programmerSizeBytes bytes)")
 
         var step = 0
-        var offset = 0u
-        var length = 0u
+        var offset = 0L
+        var length = 0L
         var totalSent = 0L
         var imageBuffer: ByteArray? = null
 
@@ -260,40 +260,73 @@ class QualcommSahara(
             while (true) {
                 step = 4
                 val readDataRequest = serial.getResponse(null, label = "Sahara ReadData/EndTransfer")
+                if (readDataRequest.size < 8) {
+                    throw BadConnectionException(
+                        message = "Sahara packet too short (${readDataRequest.size} bytes).",
+                        lastCommandHex = serial.lastCommandHex,
+                        lastResponseHex = serial.lastResponseHex,
+                        lastOffsetBytes = offset
+                    )
+                }
                 val responseId = ByteOperations.readUInt32(readDataRequest, 0)
-                if (responseId == 4u) {
+                if (responseId == QualcommSaharaCommand.EndTransfer.id) {
                     break
                 }
-                if (responseId != 3u) {
-                    step = 5
-                    throw BadConnectionException(
-                        message = "Unexpected Sahara packet ID 0x${responseId.toString(16)} during SendImage (expected 0x03 or 0x04).",
-                        lastCommandHex = serial.lastCommandHex,
-                        lastResponseHex = serial.lastResponseHex,
-                        lastOffsetBytes = offset.toLong()
-                    )
+
+                when (responseId) {
+                    QualcommSaharaCommand.ReadData.id -> {
+                        if (readDataRequest.size < 0x14) {
+                            throw BadConnectionException(
+                                message = "Sahara READ_DATA (0x03) packet too short (${readDataRequest.size} bytes).",
+                                lastCommandHex = serial.lastCommandHex,
+                                lastResponseHex = serial.lastResponseHex,
+                                lastOffsetBytes = offset
+                            )
+                        }
+                        offset = ByteOperations.readUInt32(readDataRequest, 0x0C).toLong() and 0xFFFFFFFFL
+                        length = ByteOperations.readUInt32(readDataRequest, 0x10).toLong() and 0xFFFFFFFFL
+                    }
+
+                    QualcommSaharaCommand.MemoryReadData64.id -> {
+                        if (readDataRequest.size < 0x20) {
+                            throw BadConnectionException(
+                                message = "Sahara 64BIT_READ_DATA (0x12) packet too short (${readDataRequest.size} bytes).",
+                                lastCommandHex = serial.lastCommandHex,
+                                lastResponseHex = serial.lastResponseHex,
+                                lastOffsetBytes = offset
+                            )
+                        }
+                        offset = ByteOperations.readUInt64(readDataRequest, 0x10).toLong()
+                        length = ByteOperations.readUInt64(readDataRequest, 0x18).toLong()
+                    }
+
+                    else -> {
+                        step = 5
+                        throw BadConnectionException(
+                            message = "Unexpected Sahara packet ID 0x${responseId.toString(16)} during SendImage (expected 0x03, 0x12, or 0x04).",
+                            lastCommandHex = serial.lastCommandHex,
+                            lastResponseHex = serial.lastResponseHex,
+                            lastOffsetBytes = offset
+                        )
+                    }
                 }
+                serial.lastOffsetBytes = offset
 
-                offset = ByteOperations.readUInt32(readDataRequest, 0x0C)
-                length = ByteOperations.readUInt32(readDataRequest, 0x10)
-                serial.lastOffsetBytes = offset.toLong()
-
-                val lenInt = length.toInt()
-                if (lenInt <= 0) {
+                if (length <= 0L || length > 16L * 1024L * 1024L) {
                     throw BadMessageException(
-                        message = "Invalid Sahara ReadData length $lenInt at offset 0x${offset.toString(16)}",
+                        message = "Invalid Sahara ReadData length $length at offset 0x${offset.toString(16)}",
                         lastCommandHex = serial.lastCommandHex,
                         lastResponseHex = serial.lastResponseHex,
-                        lastOffsetBytes = offset.toLong()
+                        lastOffsetBytes = offset
                     )
                 }
+                val lenInt = length.toInt()
                 if (imageBuffer == null || imageBuffer.size != lenInt) {
                     imageBuffer = ByteArray(lenInt)
                 }
 
-                val targetOffset = offset.toLong() and 0xFFFFFFFFL
-                if (programmerChannel.position() != targetOffset) {
-                    programmerChannel.position(targetOffset)
+                if (programmerChannel.position() != offset) {
+                    programmerChannel.position(offset)
                 }
 
                 step = 6
@@ -305,18 +338,19 @@ class QualcommSahara(
                             message = "Unexpected EOF reading programmer at offset 0x${offset.toString(16)} (len=0x${length.toString(16)})",
                             lastCommandHex = serial.lastCommandHex,
                             lastResponseHex = serial.lastResponseHex,
-                            lastOffsetBytes = targetOffset
+                            lastOffsetBytes = offset
                         )
                     }
                 }
 
                 step = 7
-                serial.sendData(imageBuffer, label = "Sahara Image @0x${offset.toString(16).uppercase()}")
+                val pktTag = if (responseId == QualcommSaharaCommand.MemoryReadData64.id) "64bit" else "32bit"
+                serial.sendData(imageBuffer, label = "Sahara Image($pktTag) @0x${offset.toString(16).uppercase()}")
                 totalSent += lenInt
                 onProgress?.invoke(totalSent, programmerSizeBytes.coerceAtLeast(totalSent))
             }
 
-            AppLogger.log("Programmer loaded into phone memory")
+            AppLogger.log("Programmer loaded into phone memory ($totalSent bytes)")
             return true
         } catch (ex: Exception) {
             AppLogger.logException(
@@ -337,12 +371,11 @@ class QualcommSahara(
             logHelloPacket(hello)
 
             val helloResponse = buildHelloResponsePacket(QualcommSaharaMode.ImageTransferPending)
-            serial.sendCommand(
-                helloResponse,
-                byteArrayOf(0x03, 0x00, 0x00, 0x00),
-                label = "Sahara Handshake"
-            )
-            true
+            serial.sendData(helloResponse, label = "Sahara Handshake")
+            val resp = serial.getResponse(null, label = "Sahara Handshake RX")
+            if (resp.size < 4) return false
+            val cmdId = ByteOperations.readUInt32(resp, 0)
+            cmdId == QualcommSaharaCommand.ReadData.id || cmdId == QualcommSaharaCommand.MemoryReadData64.id
         } catch (ex: Exception) {
             AppLogger.log("An unexpected error happened")
             AppLogger.logException(ex, "QualcommSahara.handshake")

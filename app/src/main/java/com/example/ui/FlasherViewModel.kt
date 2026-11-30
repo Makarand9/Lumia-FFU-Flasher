@@ -18,8 +18,12 @@ import com.example.util.AppLogger
 import com.example.util.HexExchangeEntry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -78,6 +82,20 @@ class FlasherViewModel(application: Application) : AndroidViewModel(application)
 
     private val _selectedInterfaceByDevice = MutableStateFlow<Map<String, Int?>>(emptyMap())
     val selectedInterfaceByDevice: StateFlow<Map<String, Int?>> = _selectedInterfaceByDevice.asStateFlow()
+
+    /**
+     * Emits true whenever ANY USB OTG probe, CAB transfer, FFU flash, or Emergency 9008 flash
+     * is actively running so [com.example.MainActivity] keeps `FLAG_KEEP_SCREEN_ON` enabled.
+     */
+    val isAnyUsbTransferActive: StateFlow<Boolean> = combine(
+        _isProbing,
+        flashTelemetry.map { it.isFlashing },
+        emergencyHolder.uiState.map { it.isProbing },
+        emergencyHolder.emergencyTelemetry.map { it.isFlashing },
+        cabProbeHolder.uiState.map { it.isBusy }
+    ) { probing, ffuFlashing, edlProbing, edlFlashing, cabBusy ->
+        probing || ffuFlashing || edlProbing || edlFlashing || cabBusy
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     fun selectTab(tab: FlasherTab) {
         _selectedTab.value = tab
@@ -303,6 +321,10 @@ class FlasherViewModel(application: Application) : AndroidViewModel(application)
             orchestrator = orchestrator,
             ticket = ticket
         )
+    }
+
+    fun cancelFlashOperation() {
+        FfuFlashForegroundService.requestCancelFlash()
     }
 
     fun createShareLogIntent(): Intent? {

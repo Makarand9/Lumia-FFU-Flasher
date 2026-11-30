@@ -22,9 +22,16 @@ package com.example.emergency
 
 import com.example.protocol.ByteOperations
 import com.example.util.AppLogger
+import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
+
+data class FirehoseXmlResponse(
+    val ack: Boolean,
+    val rawMode: Boolean?,
+    val responses: List<String>
+)
 
 /**
  * Metadata and command plan parsed read-only from a Lumia `.edp` Emergency Download Payload
@@ -498,5 +505,123 @@ class QualcommFirehose(
         serial.close()
         AppLogger.log("Phone has been emergency flashed successfully!")
         return true
+    }
+
+    /**
+     * Sends a standard Firehose XML command and reads XML log/response packets until
+     * `<response value="ACK" .../>` or `<response value="NAK" .../>` is received.
+     */
+    fun sendXmlCommandAndWaitAck(xml: String, label: String): FirehoseXmlResponse {
+        AppLogger.log("Firehose Out ($label): $xml")
+        serial.sendData(xml.toByteArray(StandardCharsets.US_ASCII), label = label)
+        return waitForFirehoseResponse(label)
+    }
+
+    private fun waitForFirehoseResponse(label: String): FirehoseXmlResponse {
+        val collected = mutableListOf<String>()
+        var reads = 0
+        var rawMode: Boolean? = null
+        while (reads < MAX_FIREHOSE_RESPONSE_READS) {
+            reads++
+            serial.setTimeOut(500)
+            val incoming = String(serial.getResponse(null, label = "$label RX"), StandardCharsets.US_ASCII)
+            serial.setTimeOut(200)
+            AppLogger.log("Firehose In ($label): $incoming")
+            collected.add(incoming)
+
+            if (incoming.contains("rawmode=\"true\"")) rawMode = true
+            if (incoming.contains("rawmode=\"false\"")) rawMode = false
+
+            if (incoming.contains("response value")) {
+                val ack = incoming.contains("value=\"ACK\"") || incoming.contains("ACK")
+                return FirehoseXmlResponse(ack = ack, rawMode = rawMode, responses = collected)
+            }
+        }
+        throw BadConnectionException(
+            message = "Firehose did not return 'response value' for $label after $MAX_FIREHOSE_RESPONSE_READS reads.",
+            lastCommandHex = serial.lastCommandHex,
+            lastResponseHex = serial.lastResponseHex,
+            lastOffsetBytes = serial.lastOffsetBytes
+        )
+    }
+
+    /**
+     * Standard Firehose `<configure>` XML command (negotiates eMMC/UFS storage and max payload size).
+     */
+    fun sendConfigure(
+        memoryName: String = "eMMC",
+        maxPayloadSizeToTargetInBytes: Int = 1048576,
+        zlpAwareHost: Int = 1,
+        skipStorageInit: Int = 0
+    ): FirehoseXmlResponse {
+        val xml = "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>" +
+            "<data><configure MemoryName=\"$memoryName\" Verbose=\"0\" AlwaysValidate=\"0\" " +
+            "MaxDigestTableSizeInBytes=\"8192\" MaxPayloadSizeToTargetInBytes=\"$maxPayloadSizeToTargetInBytes\" " +
+            "ZlpAwareHost=\"$zlpAwareHost\" SkipStorageInit=\"$skipStorageInit\" /></data>"
+        return sendXmlCommandAndWaitAck(xml, label = "Firehose <configure>")
+    }
+
+    /**
+     * Standard Firehose `<nop />` ping command to confirm the programmer XML shell is responsive.
+     */
+    fun sendNop(): FirehoseXmlResponse {
+        val xml = "<?xml version=\"1.0\" encoding=\"UTF-8\" ?><data><nop /></data>"
+        return sendXmlCommandAndWaitAck(xml, label = "Firehose <nop>")
+    }
+
+    /**
+     * Standard Firehose `<program>` XML command + streaming sector-aligned raw payload transfer.
+     */
+    fun sendProgram(
+        sectorSizeInBytes: Int = 512,
+        numPartitionSectors: Long,
+        startSector: String = "0",
+        physicalPartitionNumber: Int = 0,
+        dataStream: InputStream,
+        dataLengthBytes: Long,
+        onProgress: ((bytesSent: Long, totalBytes: Long) -> Unit)? = null
+    ): FirehoseXmlResponse {
+        val xml = "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>" +
+            "<data><program SECTOR_SIZE_IN_BYTES=\"$sectorSizeInBytes\" " +
+            "num_partition_sectors=\"$numPartitionSectors\" " +
+            "physical_partition_number=\"$physicalPartitionNumber\" " +
+            "start_sector=\"$startSector\" /></data>"
+        val initResp = sendXmlCommandAndWaitAck(xml, label = "Firehose <program>")
+        if (!initResp.ack) {
+            return initResp
+        }
+
+        val totalSectorBytes = numPartitionSectors * sectorSizeInBytes.toLong()
+        val buf = ByteArray(STREAM_CHUNK_BYTES)
+        var sent = 0L
+        while (sent < totalSectorBytes) {
+            val toSend = (totalSectorBytes - sent).coerceAtMost(buf.size.toLong()).toInt()
+            var filled = 0
+            while (filled < toSend) {
+                val n = dataStream.read(buf, filled, toSend - filled)
+                if (n < 0) {
+                    // Pad trailing bytes of the final sector with 0x00 if source stream ended mid-sector
+                    buf.fill(0, filled, toSend)
+                    filled = toSend
+                    break
+                }
+                filled += n
+            }
+            val slice = if (toSend == buf.size) buf else buf.copyOf(toSend)
+            serial.lastOffsetBytes = sent
+            serial.sendData(slice, label = "Firehose <program> RAW @0x${sent.toString(16).uppercase()}")
+            sent += toSend
+            onProgress?.invoke(sent.coerceAtMost(dataLengthBytes.coerceAtLeast(sent)), totalSectorBytes)
+        }
+
+        return waitForFirehoseResponse("Firehose <program> finalize")
+    }
+
+    /**
+     * Standard Firehose `<power value="reset" />` reboot command.
+     */
+    fun sendPowerReset(): FirehoseXmlResponse {
+        val xml = "<?xml version=\"1.0\" encoding=\"UTF-8\" ?><data><power value=\"reset\" /></data>"
+        return sendXmlCommandAndWaitAck(xml, label = "Firehose <power reset>")
     }
 }

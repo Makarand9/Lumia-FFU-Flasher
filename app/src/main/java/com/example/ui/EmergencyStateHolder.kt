@@ -3,6 +3,7 @@ package com.example.ui
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
+import com.example.emergency.EdlChipMode
 import com.example.emergency.EmergencyDryRunTicket
 import com.example.emergency.EmergencyOrchestrator
 import com.example.emergency.EmergencyProbeResult
@@ -12,6 +13,7 @@ import com.example.emergency.LoaderMatchStatus
 import com.example.emergency.PathAFlashMode
 import com.example.emergency.PathBFlashMode
 import com.example.emergency.PickedSafFile
+import com.example.emergency.QualcommEdlManager
 import com.example.emergency.QualcommRoleSelection
 import com.example.emergency.TrackedQualcommRole
 import com.example.protocol.FfuFile
@@ -36,6 +38,7 @@ enum class EmergencySubScreen(val title: String) {
 
 data class EmergencyUiState(
     val activeSubScreen: EmergencySubScreen = EmergencySubScreen.PROBE,
+    val edlChipMode: EdlChipMode = EdlChipMode.AUTO_DETECT,
     val protocolPath: EmergencyProtocolPath = EmergencyProtocolPath.PATH_A_DOWNLOAD_FLASHER,
     val roleSelection: QualcommRoleSelection = QualcommRoleSelection.AUTO_TRACKED,
     val pathAMode: PathAFlashMode = PathAFlashMode.RECOVER_GPT,
@@ -74,6 +77,17 @@ class EmergencyStateHolder(
 
     fun selectSubScreen(screen: EmergencySubScreen) {
         _uiState.value = _uiState.value.copy(activeSubScreen = screen)
+    }
+
+    fun selectEdlChipMode(mode: EdlChipMode) {
+        val current = _uiState.value
+        val mappedPath = QualcommEdlManager.toProtocolPath(mode, fallback = current.protocolPath)
+        _uiState.value = current.copy(
+            edlChipMode = mode,
+            protocolPath = mappedPath,
+            dryRunTicket = null,
+            dryRunError = null
+        )
     }
 
     fun selectProtocolPath(path: EmergencyProtocolPath) {
@@ -277,6 +291,23 @@ class EmergencyStateHolder(
         val rkh = _uiState.value.probeResult?.rootKeyHash
         scope.launch(Dispatchers.IO) {
             val meta = orchestrator.inspectSafFile(uri)
+            val headerProbe = try {
+                application.contentResolver.openInputStream(uri)?.use { stream ->
+                    val b = ByteArray(16)
+                    val n = stream.read(b)
+                    if (n > 0) b.copyOf(n) else ByteArray(0)
+                } ?: ByteArray(0)
+            } catch (_: Exception) {
+                ByteArray(0)
+            }
+            val current = _uiState.value
+            val resolvedPath = if (current.edlChipMode == EdlChipMode.AUTO_DETECT) {
+                val detectedMode = QualcommEdlManager.detectChipModeFromProgrammer(headerProbe, meta.displayName)
+                AppLogger.log("Auto-Detected EDL Chip Mode from '${meta.displayName}': ${detectedMode.label}")
+                QualcommEdlManager.toProtocolPath(detectedMode, fallback = current.protocolPath)
+            } else {
+                current.protocolPath
+            }
             // Also evaluate RKH if <= 512 KiB so user sees MATCH/NO MATCH immediately
             val extraEval = if (meta.sizeBytes <= 0x80000L) {
                 listOf(orchestrator.evaluateLoaderUri(uri, rkh, requireV1Armprg = false))
@@ -287,6 +318,7 @@ class EmergencyStateHolder(
                 extraEval.any { it.uriString == old.uriString }
             } + extraEval)
             _uiState.value = _uiState.value.copy(
+                protocolPath = resolvedPath,
                 selectedProgrammer = meta,
                 loaderEvaluations = merged,
                 dryRunTicket = null,

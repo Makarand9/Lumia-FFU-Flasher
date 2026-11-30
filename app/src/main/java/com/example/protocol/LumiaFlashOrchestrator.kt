@@ -140,7 +140,8 @@ data class DryRunTicket(
     val mismatchOrBlockerReason: String?,
     val plannedWritesPreview: List<PlannedFlashWrite>,
     val totalPlannedWritesCount: Int,
-    val timestampMs: Long = System.currentTimeMillis()
+    val timestampMs: Long = System.currentTimeMillis(),
+    val ffuPlatformIds: List<String> = if (ffuPlatformId.isNotBlank()) listOf(ffuPlatformId) else emptyList()
 ) {
     val isReadyToFlash: Boolean
         get() = isPlatformMatched && isProtocolSupported && mismatchOrBlockerReason == null
@@ -656,23 +657,26 @@ class LumiaFlashOrchestrator(
             if (phoneWriteBuf > 0) phoneWriteBuf else 0x40000 // 256 KB fallback
         }
 
-        // Platform ID compatibility check:
-        // Nokia PlatformID in FFU is e.g. "Nokia.MSM8960.P6036.1.2" while phone reports "Nokia.MSM8960.P6036" or exact prefix match
-        val ffuPlatformClean = ffu.platformId.trim()
+        // Platform ID compatibility check against ALL Platform IDs declared in the FFU StoreHeader
+        val ffuPlatformIdsClean = ffu.platformIds.ifEmpty {
+            listOf(ffu.platformId.trim()).filter { it.isNotEmpty() }
+        }
+        val ffuPlatformClean = ffuPlatformIdsClean.joinToString(", ")
         val phonePlatformClean = phonePlatformId.trim()
-        val isPlatformMatched = flashInfo != null &&
-            phonePlatformClean.isNotEmpty() &&
-            (ffuPlatformClean.equals(phonePlatformClean, ignoreCase = true) ||
-                ffuPlatformClean.startsWith("$phonePlatformClean.", ignoreCase = true) ||
-                phonePlatformClean.startsWith("$ffuPlatformClean.", ignoreCase = true))
+        val platformCheck = FfuFlasher.verifyPlatformIdCompatibility(
+            ffuPlatformIds = ffuPlatformIdsClean,
+            phonePlatformId = flashInfo?.platformId
+        )
+        val isPlatformMatched = flashInfo != null && platformCheck.isMatched
 
-        val hasBatteryWarning = phoneChargePercent != null && phoneChargePercent in 0..24
+        val hasBatteryWarning = phoneChargePercent != null && phoneChargePercent in 0..49
 
         val blockerReason = when {
             usbDevice == null -> "No Lumia device has been probed yet. Run PROBE first."
             flashInfo == null -> "Phone was probed in ${latestProbeResult.detectedAppType ?: "non-FlashApp"} mode. Switch or reconnect in FlashApp mode and run PROBE to verify Platform ID."
             !isProtocolSupported -> "Sync protocol v1 or v2 is not supported by phone (mask=0x${"%04X".format(supportedMaskInt)})."
-            !isPlatformMatched -> "Platform ID mismatch! FFU targets '$ffuPlatformClean' but phone reported '$phonePlatformClean'."
+            !isPlatformMatched -> platformCheck.errorMessage
+                ?: "PLATFORM ID MISMATCH! FFU targets '$ffuPlatformClean' but phone reported '$phonePlatformClean'."
             else -> null
         }
 
@@ -810,7 +814,8 @@ class LumiaFlashOrchestrator(
             hasBatteryWarning = hasBatteryWarning,
             mismatchOrBlockerReason = blockerReason,
             plannedWritesPreview = plannedWrites,
-            totalPlannedWritesCount = writeIdx + 1
+            totalPlannedWritesCount = writeIdx + 1,
+            ffuPlatformIds = ffuPlatformIdsClean
         )
     }
 
@@ -823,6 +828,7 @@ class LumiaFlashOrchestrator(
      */
     suspend fun executeFlash(
         ticket: DryRunTicket,
+        isCancelled: () -> Boolean = { false },
         onProgress: (stage: String, percentage: Int, bytesWritten: Long, totalBytes: Long, speedMbps: Double, etaSeconds: Long?, retriesUsed: Int) -> Unit
     ): FlashExecutionResult {
         val startTimeMs = SystemClock.elapsedRealtime()
@@ -853,13 +859,16 @@ class LumiaFlashOrchestrator(
             }
 
             usbConn.use { conn ->
-                // Re-verify platform ID matches the ticket before writing
+                // MANDATORY PRE-FLASH SAFETY CHECK: Re-verify live Platform ID against ALL FFU Platform IDs
                 val livePlatform = flashInfo.platformId?.trim().orEmpty()
-                if (!ticket.ffuPlatformId.equals(livePlatform, ignoreCase = true) &&
-                    !ticket.ffuPlatformId.startsWith("$livePlatform.", ignoreCase = true)
-                ) {
+                val liveCheck = FfuFlasher.verifyPlatformIdCompatibility(
+                    ffuPlatformIds = ticket.ffuPlatformIds,
+                    phonePlatformId = livePlatform
+                )
+                if (!liveCheck.isMatched) {
                     throw WPinternalsException(
-                        "Aborting Flash: Live phone Platform ID '$livePlatform' does not match Dry Run Platform ID '${ticket.ffuPlatformId}'."
+                        liveCheck.errorMessage
+                            ?: "Aborting Flash: Live phone Platform ID '$livePlatform' does not match FFU Platform ID '${ticket.ffuPlatformId}'."
                     )
                 }
 
@@ -910,6 +919,12 @@ class LumiaFlashOrchestrator(
                     // 2. Stream payload chunks in transferSize blocks (never loading entire FFU into RAM, never resending chunks)
                     val transferBuffer = ByteArray(ticket.transferSize)
                     while (currentOffset < ticket.ffuTotalSize) {
+                        if (isCancelled()) {
+                            AppLogger.log("FLASH CANCELLED BY USER between blocks at offset 0x${"%X".format(currentOffset)} ($chunksSent blocks written).")
+                            throw WPinternalsException(
+                                "Flash cancelled by user between blocks at offset 0x${"%X".format(currentOffset)} ($chunksSent chunks sent). Phone was NOT rebooted."
+                            )
+                        }
                         val bytesToRead = min(ticket.transferSize.toLong(), ticket.ffuTotalSize - currentOffset).toInt()
                         val chunkSlice = if (bytesToRead == transferBuffer.size) transferBuffer else ByteArray(bytesToRead)
 
@@ -939,6 +954,11 @@ class LumiaFlashOrchestrator(
                         currentOffset = nextOffset
                         chunksSent++
                         progressUpdater.setProgress(currentOffset)
+                    }
+
+                    if (isCancelled()) {
+                        AppLogger.log("FLASH CANCELLED BY USER before final ResetPhone (NOKR).")
+                        throw WPinternalsException("Flash cancelled by user before final ResetPhone (NOKR).")
                     }
 
                     // 3. Final write: ResetPhone (NOKR)

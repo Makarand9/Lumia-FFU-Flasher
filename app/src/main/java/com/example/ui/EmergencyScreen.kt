@@ -54,6 +54,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.emergency.EdlChipMode
 import com.example.emergency.EmergencyDryRunTicket
 import com.example.emergency.EmergencyProtocolPath
 import com.example.emergency.LoaderEvaluation
@@ -85,6 +86,7 @@ fun EmergencyScreen(
     emergencyHolder: EmergencyStateHolder,
     connectedDevices: List<UsbDeviceSummary>,
     usbHexLog: List<HexExchangeEntry>,
+    appLogLines: List<String>,
     onScanUsb: () -> Unit,
     onRequestPermission: (UsbDeviceSummary) -> Unit,
     onClearHexLog: () -> Unit,
@@ -166,9 +168,11 @@ fun EmergencyScreen(
                 trackedRole = trackedRole,
                 emergencyDevices = emergencyDevices,
                 usbHexLog = usbHexLog,
+                appLogLines = appLogLines,
                 isDryRunUnlocked = isDryRunUnlocked,
                 onScanUsb = onScanUsb,
                 onRequestPermission = onRequestPermission,
+                onSelectEdlChipMode = { emergencyHolder.selectEdlChipMode(it) },
                 onSelectProtocolPath = { emergencyHolder.selectProtocolPath(it) },
                 onSelectRoleOverride = { emergencyHolder.selectRoleOverride(it) },
                 onRunProbe = { emergencyHolder.runEmergencyProbe(it) },
@@ -184,6 +188,8 @@ fun EmergencyScreen(
                 activeDevice = activeDevice,
                 selectedLoader = emergencyHolder.currentSelectedLoader(state),
                 isFlashUnlocked = isFlashUnlocked,
+                appLogLines = appLogLines,
+                onClearLog = onClearHexLog,
                 onSelectPathAMode = { emergencyHolder.selectPathAMode(it) },
                 onSelectPathBMode = { emergencyHolder.selectPathBMode(it) },
                 onPickGptFile = onPickGptFile,
@@ -198,6 +204,8 @@ fun EmergencyScreen(
                 ticket = state.dryRunTicket,
                 isFlashUnlocked = isFlashUnlocked,
                 telemetry = telemetry,
+                appLogLines = appLogLines,
+                onClearLog = onClearHexLog,
                 onConfirmEmergencyFlash = { typed ->
                     emergencyHolder.startEmergencyFlash(activeDevice, typed)
                 },
@@ -284,9 +292,11 @@ private fun EmergencyProbeSubScreen(
     trackedRole: TrackedQualcommRole,
     emergencyDevices: List<UsbDeviceSummary>,
     usbHexLog: List<HexExchangeEntry>,
+    appLogLines: List<String>,
     isDryRunUnlocked: Boolean,
     onScanUsb: () -> Unit,
     onRequestPermission: (UsbDeviceSummary) -> Unit,
+    onSelectEdlChipMode: (EdlChipMode) -> Unit,
     onSelectProtocolPath: (EmergencyProtocolPath) -> Unit,
     onSelectRoleOverride: (QualcommRoleSelection) -> Unit,
     onRunProbe: (UsbDeviceSummary) -> Unit,
@@ -333,6 +343,43 @@ private fun EmergencyProbeSubScreen(
                             Icon(Icons.Default.Refresh, contentDescription = "Scan USB", modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("Scan")
+                        }
+                    }
+
+                    HorizontalDivider(color = LumiaBorder)
+
+                    Text(
+                        text = "Chipset Generation / EDL Mode:",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = LumiaCyan
+                    )
+                    EdlChipMode.entries.forEach { mode ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { onSelectEdlChipMode(mode) }
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = state.edlChipMode == mode,
+                                onClick = { onSelectEdlChipMode(mode) },
+                                modifier = Modifier.testTag("emergency_chip_mode_${mode.name.lowercase()}")
+                            )
+                            Column {
+                                Text(
+                                    text = mode.label,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = if (state.edlChipMode == mode) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (state.edlChipMode == mode) TelemetryGreen else TextSecondary
+                                )
+                                Text(
+                                    text = mode.subtitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TextMuted
+                                )
+                            }
                         }
                     }
 
@@ -602,6 +649,17 @@ private fun EmergencyProbeSubScreen(
                 onClear = onClearHexLog
             )
         }
+
+        item {
+            LiveMonospaceLogCard(
+                title = "Emergency 9008 Live Session Log",
+                logLines = appLogLines,
+                placeholderText = "Connect a Qualcomm 9008 device and run Read-Only Probe.",
+                clipboardLabel = "Lumia Emergency 9008 Log",
+                onClear = onClearHexLog,
+                testTagPrefix = "emergency_probe_live_log"
+            )
+        }
     }
 }
 
@@ -696,6 +754,8 @@ private fun EmergencyDryRunSubScreen(
     activeDevice: UsbDeviceSummary?,
     selectedLoader: LoaderEvaluation?,
     isFlashUnlocked: Boolean,
+    appLogLines: List<String>,
+    onClearLog: () -> Unit,
     onSelectPathAMode: (PathAFlashMode) -> Unit,
     onSelectPathBMode: (PathBFlashMode) -> Unit,
     onPickGptFile: () -> Unit,
@@ -812,7 +872,9 @@ private fun EmergencyDryRunSubScreen(
                                         ?: "Pick Programmer (.ede / .mbn / .hex)"
                                 )
                             }
-                            if (state.pathBMode == PathBFlashMode.SEND_ED_PAYLOAD) {
+                            if (state.pathBMode == PathBFlashMode.SEND_ED_PAYLOAD ||
+                                state.pathBMode == PathBFlashMode.FIREHOSE_XML_CONFIGURE_PROGRAM_RESET
+                            ) {
                                 OutlinedButton(
                                     onClick = onPickPayloadFile,
                                     modifier = Modifier
@@ -821,7 +883,11 @@ private fun EmergencyDryRunSubScreen(
                                 ) {
                                     Text(
                                         state.selectedPayload?.let { "Payload: ${it.displayName} (${it.sizeBytes} B)" }
-                                            ?: "Pick Emergency Payload (.edp)"
+                                            ?: if (state.pathBMode == PathBFlashMode.SEND_ED_PAYLOAD) {
+                                                "Pick Emergency Payload (.edp)"
+                                            } else {
+                                                "Pick Optional Image to <program> (.mbn / .bin)"
+                                            }
                                     )
                                 }
                             }
@@ -936,6 +1002,16 @@ private fun EmergencyDryRunSubScreen(
                 }
             }
         }
+        item {
+            LiveMonospaceLogCard(
+                title = "Emergency Dry Run Session Log",
+                logLines = appLogLines,
+                placeholderText = "Select programmer / payload files and tap Run Dry Run Plan.",
+                clipboardLabel = "Lumia Emergency Dry Run Log",
+                onClear = onClearLog,
+                testTagPrefix = "emergency_dry_run_live_log"
+            )
+        }
     }
 }
 
@@ -944,6 +1020,8 @@ private fun EmergencyFlashSubScreen(
     ticket: EmergencyDryRunTicket?,
     isFlashUnlocked: Boolean,
     telemetry: EmergencyFlashServiceTelemetry,
+    appLogLines: List<String>,
+    onClearLog: () -> Unit,
     onConfirmEmergencyFlash: (String) -> Unit,
     onShareLogs: () -> Unit
 ) {
@@ -973,7 +1051,7 @@ private fun EmergencyFlashSubScreen(
                         color = TelemetryRed
                     )
                     Text(
-                        text = "No retries or resends will occur. Flashing stops immediately on the first error. Type EMERGENCY in all caps to continue.",
+                        text = "Qualcomm PBL strictly requires the exact digitally signed emergency file (.hex/.ede/.mbn/.edp) built for your specific Lumia chipset. No retries or resends will occur — flashing stops immediately on the first error. Type EMERGENCY in all caps to continue.",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
@@ -1163,6 +1241,17 @@ private fun EmergencyFlashSubScreen(
                     }
                 }
             }
+        }
+
+        item {
+            LiveMonospaceLogCard(
+                title = "Emergency 9008 Live Flash Log",
+                logLines = appLogLines,
+                placeholderText = "Live Sahara / Firehose / DLOAD logs appear here during Emergency Flash.",
+                clipboardLabel = "Lumia Emergency Flash Log",
+                onClear = if (!telemetry.isFlashing) onClearLog else null,
+                testTagPrefix = "emergency_flash_live_log"
+            )
         }
     }
 }

@@ -82,7 +82,8 @@ enum class PathAFlashMode(val label: String) {
 }
 
 enum class PathBFlashMode(val label: String) {
-    SEND_ED_PAYLOAD("Load Programmer + Send .edp Payload"),
+    SEND_ED_PAYLOAD("Load Programmer + Send .edp Payload (Lumia VIP)"),
+    FIREHOSE_XML_CONFIGURE_PROGRAM_RESET("Sahara Load Programmer + Firehose XML (<configure>/<nop>/<program>/<power reset>)"),
     TEST_PROGRAMMER_RESET("Load Programmer + Firehose Reset (Test)")
 }
 
@@ -951,6 +952,53 @@ class EmergencyOrchestrator(
                         }
                     }
 
+                    PathBFlashMode.FIREHOSE_XML_CONFIGURE_PROGRAM_RESET -> {
+                        steps.add(
+                            EmergencyDryRunStep(
+                                stepNumber = stepNum++,
+                                phase = "Path B — QualcommFirehose (XML)",
+                                commandDescription = "Firehose <configure MemoryName=\"eMMC\" MaxPayloadSizeToTargetInBytes=\"1048576\" ZlpAwareHost=\"1\" />",
+                                targetOffsetHex = null,
+                                lengthBytes = 190L,
+                                notes = "Negotiates eMMC/UFS storage and payload size; expects ACK"
+                            )
+                        )
+                        steps.add(
+                            EmergencyDryRunStep(
+                                stepNumber = stepNum++,
+                                phase = "Path B — QualcommFirehose (XML)",
+                                commandDescription = "Firehose <nop />",
+                                targetOffsetHex = null,
+                                lengthBytes = 56L,
+                                notes = "Verifies programmer XML shell is responsive"
+                            )
+                        )
+                        if (selectedPayload != null && selectedPayload.sizeBytes > 0L) {
+                            val sectors = (selectedPayload.sizeBytes + 511L) / 512L
+                            steps.add(
+                                EmergencyDryRunStep(
+                                    stepNumber = stepNum++,
+                                    phase = "Path B — QualcommFirehose (XML)",
+                                    commandDescription = "Firehose <program SECTOR_SIZE_IN_BYTES=\"512\" num_partition_sectors=\"$sectors\" start_sector=\"0\" /> ('${selectedPayload.displayName}')",
+                                    targetOffsetHex = "0x00000000",
+                                    lengthBytes = selectedPayload.sizeBytes,
+                                    notes = "Streams raw payload in 64 KiB chunks after rawmode=\"true\" ACK"
+                                )
+                            )
+                            totalTransferBytes += selectedPayload.sizeBytes
+                        }
+                        steps.add(
+                            EmergencyDryRunStep(
+                                stepNumber = stepNum++,
+                                phase = "Path B — QualcommFirehose (XML)",
+                                commandDescription = "Firehose <power value=\"reset\" />",
+                                targetOffsetHex = null,
+                                lengthBytes = 72L,
+                                notes = "Reboots phone into UEFI Flash Mode"
+                            )
+                        )
+                    }
+
                     PathBFlashMode.TEST_PROGRAMMER_RESET -> {
                         steps.add(
                             EmergencyDryRunStep(
@@ -1280,6 +1328,69 @@ class EmergencyOrchestrator(
                                         lastOffsetBytes = s.lastOffsetBytes
                                     )
                                 }
+                            }
+
+                            PathBFlashMode.FIREHOSE_XML_CONFIGURE_PROGRAM_RESET -> {
+                                Thread.sleep(600L)
+                                currentStep = "Path B: Firehose <configure>"
+                                emitProgress(currentStep, afterProgBytes)
+                                val cfgResp = firehose.sendConfigure(memoryName = "eMMC")
+                                if (!cfgResp.ack) {
+                                    throw BadConnectionException(
+                                        message = "Firehose <configure> returned NAK.",
+                                        lastCommandHex = s.lastCommandHex,
+                                        lastResponseHex = s.lastResponseHex,
+                                        lastOffsetBytes = s.lastOffsetBytes
+                                    )
+                                }
+
+                                currentStep = "Path B: Firehose <nop />"
+                                emitProgress(currentStep, afterProgBytes)
+                                val nopResp = firehose.sendNop()
+                                if (!nopResp.ack) {
+                                    throw BadConnectionException(
+                                        message = "Firehose <nop /> returned NAK.",
+                                        lastCommandHex = s.lastCommandHex,
+                                        lastResponseHex = s.lastResponseHex,
+                                        lastOffsetBytes = s.lastOffsetBytes
+                                    )
+                                }
+
+                                val payload = ticket.selectedPayload
+                                if (payload != null && payload.sizeBytes > 0L) {
+                                    val sectors = (payload.sizeBytes + 511L) / 512L
+                                    currentStep = "Path B: Firehose <program> ${payload.displayName}"
+                                    emitProgress(currentStep, afterProgBytes)
+                                    val payloadStream = context.contentResolver.openInputStream(Uri.parse(payload.uriString))
+                                        ?: throw WPinternalsException("Payload Open Error", "Unable to open ${payload.displayName}")
+                                    payloadStream.use { stream ->
+                                        val progResp = firehose.sendProgram(
+                                            sectorSizeInBytes = 512,
+                                            numPartitionSectors = sectors,
+                                            startSector = "0",
+                                            physicalPartitionNumber = 0,
+                                            dataStream = stream,
+                                            dataLengthBytes = payload.sizeBytes
+                                        ) { sent, _ ->
+                                            emitProgress(
+                                                "Firehose <program> ${payload.displayName}...",
+                                                (afterProgBytes + sent).coerceAtMost(totalBytes)
+                                            )
+                                        }
+                                        if (!progResp.ack) {
+                                            throw BadConnectionException(
+                                                message = "Firehose <program> returned NAK for ${payload.displayName}.",
+                                                lastCommandHex = s.lastCommandHex,
+                                                lastResponseHex = s.lastResponseHex,
+                                                lastOffsetBytes = s.lastOffsetBytes
+                                            )
+                                        }
+                                    }
+                                }
+
+                                currentStep = "Path B: Firehose <power value=\"reset\" />"
+                                emitProgress(currentStep, totalBytes)
+                                firehose.sendPowerReset()
                             }
 
                             PathBFlashMode.TEST_PROGRAMMER_RESET -> {

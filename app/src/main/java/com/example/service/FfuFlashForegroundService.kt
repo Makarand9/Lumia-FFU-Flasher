@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Real-time telemetry state exposed by [FfuFlashForegroundService] while flashing.
@@ -109,6 +110,11 @@ class FfuFlashForegroundService : Service() {
                 runEmergencyFlashInBackground(orchestrator, ticket)
             }
 
+            ACTION_CANCEL_FLASH -> {
+                cancelRequested.set(true)
+                AppLogger.log("User requested FFU flash cancellation (will stop cleanly between blocks).")
+            }
+
             ACTION_STOP_SERVICE -> {
                 releaseWakeLockSafely()
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -147,9 +153,13 @@ class FfuFlashForegroundService : Service() {
             lastResult = null
         )
 
+        cancelRequested.set(false)
         flashJob = serviceScope.launch {
             try {
-                val result = orchestrator.executeFlash(ticket) { stage, pct, written, total, speedMbps, etaSec, retries ->
+                val result = orchestrator.executeFlash(
+                    ticket = ticket,
+                    isCancelled = { cancelRequested.get() }
+                ) { stage, pct, written, total, speedMbps, etaSec, retries ->
                     _telemetry.value = FlashServiceTelemetry(
                         isFlashing = true,
                         stageText = stage,
@@ -345,7 +355,10 @@ class FfuFlashForegroundService : Service() {
         private const val NOTIFICATION_ID = 1020
         const val ACTION_START_FLASH = "com.example.service.action.START_FLASH"
         const val ACTION_START_EMERGENCY_FLASH = "com.example.service.action.START_EMERGENCY_FLASH"
+        const val ACTION_CANCEL_FLASH = "com.example.service.action.CANCEL_FLASH"
         const val ACTION_STOP_SERVICE = "com.example.service.action.STOP_SERVICE"
+
+        private val cancelRequested = AtomicBoolean(false)
 
         private val _telemetry = MutableStateFlow(FlashServiceTelemetry())
         val telemetry: StateFlow<FlashServiceTelemetry> = _telemetry.asStateFlow()
@@ -365,11 +378,17 @@ class FfuFlashForegroundService : Service() {
         @Volatile
         private var activeEmergencyOrchestrator: EmergencyOrchestrator? = null
 
+        fun requestCancelFlash() {
+            cancelRequested.set(true)
+            AppLogger.log("Cancel requested for active FFU flash — stopping cleanly between blocks.")
+        }
+
         fun startFlashService(
             context: Context,
             orchestrator: LumiaFlashOrchestrator,
             ticket: DryRunTicket
         ) {
+            cancelRequested.set(false)
             pendingTicket = ticket
             activeOrchestrator = orchestrator
             val intent = Intent(context, FfuFlashForegroundService::class.java).apply {
@@ -387,6 +406,7 @@ class FfuFlashForegroundService : Service() {
             orchestrator: EmergencyOrchestrator,
             ticket: EmergencyDryRunTicket
         ) {
+            cancelRequested.set(false)
             pendingEmergencyTicket = ticket
             activeEmergencyOrchestrator = orchestrator
             val intent = Intent(context, FfuFlashForegroundService::class.java).apply {

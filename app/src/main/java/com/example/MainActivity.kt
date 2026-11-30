@@ -7,6 +7,7 @@ import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -14,8 +15,11 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.FlasherViewModel
 import com.example.ui.MainScreen
 import com.example.ui.theme.MyApplicationTheme
@@ -49,6 +53,19 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             MyApplicationTheme {
+                // Keep FLAG_KEEP_SCREEN_ON active during any USB transfer, CAB push, FFU flash, or EDL flash
+                val isUsbTransferActive by viewModel.isAnyUsbTransferActive.collectAsStateWithLifecycle()
+                DisposableEffect(isUsbTransferActive) {
+                    if (isUsbTransferActive) {
+                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    } else {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                    onDispose {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                }
+
                 // Request notification permission on Android 13+ so ForegroundService progress bar is visible
                 val notifPermissionLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.RequestPermission()
@@ -119,6 +136,29 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                // SAF pickers for Universal CAB Updater (Android iutool): Folder, Multiple .cab, .zip
+                val cabFolderLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenDocumentTree()
+                ) { treeUri ->
+                    if (treeUri != null) {
+                        viewModel.cabProbeHolder.onCabFolderPicked(treeUri)
+                    }
+                }
+                val cabFilesLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenMultipleDocuments()
+                ) { uris ->
+                    if (uris.isNotEmpty()) {
+                        viewModel.cabProbeHolder.onCabFilesPicked(uris)
+                    }
+                }
+                val cabZipLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenDocument()
+                ) { uri ->
+                    if (uri != null) {
+                        viewModel.cabProbeHolder.onCabZipPicked(uri)
+                    }
+                }
+
                 MainScreen(
                     viewModel = viewModel,
                     onPickFfuFile = {
@@ -141,6 +181,15 @@ class MainActivity : ComponentActivity() {
                     },
                     onPickEmergencyPayloadFile = {
                         emergencyPayloadLauncher.launch(arrayOf("*/*"))
+                    },
+                    onPickCabFolder = {
+                        cabFolderLauncher.launch(null)
+                    },
+                    onPickCabFiles = {
+                        cabFilesLauncher.launch(arrayOf("*/*"))
+                    },
+                    onPickCabZip = {
+                        cabZipLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*"))
                     },
                     onShareLogFile = {
                         val shareIntent = viewModel.createShareLogIntent()

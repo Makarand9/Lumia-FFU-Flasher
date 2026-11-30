@@ -18,6 +18,7 @@ import java.nio.charset.StandardCharsets
  */
 interface MtpBulkTransport : AutoCloseable {
     val maxInPacketSize: Int
+    val maxOutPacketSize: Int get() = 512
     fun bulkOut(buffer: ByteArray, length: Int, timeoutMs: Int): Int
     fun bulkIn(buffer: ByteArray, length: Int, timeoutMs: Int): Int
     override fun close()
@@ -35,6 +36,9 @@ class AndroidMtpBulkTransport(
 
     override val maxInPacketSize: Int
         get() = bulkInEndpoint.maxPacketSize.coerceAtLeast(64)
+
+    override val maxOutPacketSize: Int
+        get() = bulkOutEndpoint.maxPacketSize.coerceAtLeast(64)
 
     override fun bulkOut(buffer: ByteArray, length: Int, timeoutMs: Int): Int {
         return connection.bulkTransfer(bulkOutEndpoint, buffer, length, timeoutMs)

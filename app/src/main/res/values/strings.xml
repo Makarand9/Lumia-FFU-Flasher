@@ -1,6 +1,6 @@
 <resources>
     <string name="app_name">Lumia FFU Flasher</string>
-    <string name="app_subtitle">Nokia Lumia 1020 USB OTG FFU Protocol Port (WPinternals MIT)</string>
+    <string name="app_subtitle">Universal Lumia USB OTG Suite (MTP CAB • UEFI FFU • EDL 9008)</string>
     <string name="nav_probe">PROBE</string>
     <string name="nav_dry_run">DRY RUN</string>
     <string name="nav_flash">FLASH</string>
@@ -9,6 +9,12 @@
     <string name="nav_about">ABOUT</string>
 
     <string name="cab_probe_title">CAB Updater (Probe)</string>
+    <string name="cab_updater_title">Lumia CAB Updater (Android iutool)</string>
+    <string name="cab_updater_badge">UNIVERSAL MTP 1.1 • WP8.1 &amp; W10M</string>
+    <string name="cab_updater_subtitle">Push signed Windows Phone .cab / .spkg updates over USB OTG using MtpDuDeviceService (0x9412 Clean Staging, 0x9413 Stream with USB ZLP, 0x9411 Start Update) or run a safe read-only MTP 1.1 probe.</string>
+    <string name="cab_action_probe_btn">1. Probe Device (Read-Only)</string>
+    <string name="cab_action_clean_btn">2. Clean Staging (0x9412)</string>
+    <string name="cab_action_push_btn">3. Push CABs &amp; Start Update</string>
     <string name="cab_probe_readonly_badge">READ-ONLY MTP 1.1 PROBE • NO WRITES</string>
     <string name="cab_probe_subtitle">Performs a safe, read-only USB OTG MTP 1.1 Device Service scan (0x1002, 0x1001, 0x9301–0x9303, 0x1004, 0x1003) on a normally booted WP8.1 or W10M Lumia. Does not modify or delete anything on the phone.</string>
     <string name="cab_probe_no_usb">No USB OTG device detected. Connect a normally booted Windows Phone (WP8.1/W10M) via USB OTG.</string>
@@ -17,16 +23,16 @@
     <string name="cab_probe_copy_log_btn">Copy Full Log</string>
     <string name="cab_probe_copied_notice">Copied to Clipboard</string>
     <string name="cab_probe_clear_btn">Clear</string>
-    <string name="cab_probe_log_header">MTP 1.1 LIVE PROBE LOG (MONOSPACE)</string>
-    <string name="cab_probe_log_placeholder">Tap \"Scan Lumia MTP Services\" to run a safe read-only MTP 1.1 scan:\n  A) OpenSession (0x1002)\n  B) GetDeviceInfo (0x1001)\n  C) GetServiceIDs (0x9301)\n  D) GetServiceInfo (0x9302) + DU/Update Capabilities (0x9303) &amp; StorageIDs (0x1004)\n  E) CloseSession (0x1003)</string>
+    <string name="cab_probe_log_header">MTP 1.1 CAB UPDATER LOG</string>
+    <string name="cab_probe_log_placeholder">Connect a normally booted WP8.1/W10M Lumia (screen unlocked) via USB OTG.\n  1. Probe Device (Read-Only) — verify MtpDuDeviceService\n  2. Clean Staging (0x9412) — clear prior staged CABs\n  3. Pick Folder / .cab Files / .zip &amp; Push CABs (0x9413 + 0x9411)</string>
 
     <string name="cd_share_log">Share session log file</string>
     <string name="cd_usb_refresh">Scan connected USB OTG devices</string>
 
     <string name="probe_title">1. USB OTG Hardware Probe (Read-Only)</string>
-    <string name="probe_subtitle">Enumerates USB VID/PID/interfaces/endpoints and runs only read-only identify queries (NOKI, NOKV, NOKXFR, NOKT) from WPinternals.</string>
+    <string name="probe_subtitle">Enumerates USB VID/PID/interfaces/endpoints and runs only read-only identify queries (NOKI, NOKV, NOKXFR, NOKT) on Spec A &amp; Spec B Lumias.</string>
     <string name="probe_scan_btn">Scan USB</string>
-    <string name="probe_no_devices">No USB OTG devices detected. Connect your Nokia Lumia 1020 via a USB OTG adapter to your Pixel 6a.</string>
+    <string name="probe_no_devices">No USB OTG devices detected. Connect your Nokia / Microsoft Lumia via a USB OTG adapter.</string>
     <string name="probe_request_perm_btn">Grant USB Permission</string>
     <string name="probe_identify_btn">Run Read-Only Identify Queries</string>
     <string name="probe_switch_to_flash_btn">Switch to FlashApp Mode</string>

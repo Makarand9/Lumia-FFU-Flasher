@@ -14,7 +14,8 @@ import org.junit.Test
 class MtpDuScannerTest {
 
     private class MockMtpBulkTransport(
-        override val maxInPacketSize: Int = 64
+        override val maxInPacketSize: Int = 64,
+        override val maxOutPacketSize: Int = 512
     ) : MtpBulkTransport {
         val sentPackets = mutableListOf<ByteArray>()
         private val rxChunks = ArrayDeque<ByteArray>()

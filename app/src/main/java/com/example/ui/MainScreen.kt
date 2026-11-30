@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.PlayArrow
@@ -105,6 +106,9 @@ fun MainScreen(
     onPickEmergencyFfuFile: () -> Unit,
     onPickEmergencyProgrammerFile: () -> Unit,
     onPickEmergencyPayloadFile: () -> Unit,
+    onPickCabFolder: () -> Unit,
+    onPickCabFiles: () -> Unit,
+    onPickCabZip: () -> Unit,
     onShareLogFile: () -> Unit
 ) {
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
@@ -112,6 +116,7 @@ fun MainScreen(
     val probeResult by viewModel.latestProbeResult.collectAsStateWithLifecycle()
     val isProbing by viewModel.isProbing.collectAsStateWithLifecycle()
     val usbHexLog by viewModel.usbHexLog.collectAsStateWithLifecycle()
+    val appLogLines by viewModel.appLogLines.collectAsStateWithLifecycle()
     val selectedFfuUri by viewModel.selectedFfuUri.collectAsStateWithLifecycle()
     val selectedFfuName by viewModel.selectedFfuName.collectAsStateWithLifecycle()
     val isRunningDryRun by viewModel.isRunningDryRun.collectAsStateWithLifecycle()
@@ -307,6 +312,7 @@ fun MainScreen(
                             probeResult = probeResult,
                             isProbing = isProbing,
                             usbHexLog = usbHexLog,
+                            appLogLines = appLogLines,
                             onScanUsb = { viewModel.scanUsbDevices() },
                             onSelectInterface = { deviceName, interfaceId ->
                                 viewModel.selectUsbInterface(deviceName, interfaceId)
@@ -324,6 +330,8 @@ fun MainScreen(
                             isRunningDryRun = isRunningDryRun,
                             dryRunTicket = dryRunTicket,
                             dryRunError = dryRunError,
+                            appLogLines = appLogLines,
+                            onClearLog = { viewModel.clearHexLog() },
                             onPickFfu = onPickFfuFile,
                             onReRunDryRun = { viewModel.runDryRunForSelectedFile() },
                             onProceedToFlash = { viewModel.selectTab(FlasherTab.FLASH) }
@@ -335,7 +343,10 @@ fun MainScreen(
                             confirmText = flashConfirmText,
                             onConfirmTextChange = { viewModel.updateFlashConfirmText(it) },
                             telemetry = flashTelemetry,
+                            appLogLines = appLogLines,
+                            onClearLog = { viewModel.clearHexLog() },
                             onExecuteFlash = { viewModel.startFlashOperation() },
+                            onCancelFlash = { viewModel.cancelFlashOperation() },
                             onShareLogs = onShareLogFile
                         )
 
@@ -343,6 +354,7 @@ fun MainScreen(
                             emergencyHolder = viewModel.emergencyHolder,
                             connectedDevices = connectedDevices,
                             usbHexLog = usbHexLog,
+                            appLogLines = appLogLines,
                             onScanUsb = { viewModel.scanUsbDevices() },
                             onRequestPermission = { viewModel.requestUsbPermission(it) },
                             onClearHexLog = { viewModel.clearHexLog() },
@@ -358,11 +370,16 @@ fun MainScreen(
                         FlasherTab.CAB_PROBE -> CabProbeScreen(
                             cabProbeHolder = viewModel.cabProbeHolder,
                             connectedDevices = connectedDevices,
-                            onScanUsb = { viewModel.scanUsbDevices() }
+                            onScanUsb = { viewModel.scanUsbDevices() },
+                            onPickCabFolder = onPickCabFolder,
+                            onPickCabFiles = onPickCabFiles,
+                            onPickCabZip = onPickCabZip
                         )
 
                         FlasherTab.ABOUT -> AboutScreen(
                             logFilePath = AppLogger.getCurrentLogFile()?.absolutePath ?: "N/A",
+                            appLogLines = appLogLines,
+                            onClearLog = { viewModel.clearHexLog() },
                             onShareLogs = onShareLogFile
                         )
                     }
@@ -423,6 +440,7 @@ private fun ProbeScreen(
     probeResult: ProbeResult?,
     isProbing: Boolean,
     usbHexLog: List<HexExchangeEntry>,
+    appLogLines: List<String>,
     onScanUsb: () -> Unit,
     onSelectInterface: (String, Int?) -> Unit,
     onRequestPermission: (UsbDeviceSummary) -> Unit,
@@ -601,6 +619,17 @@ private fun ProbeScreen(
             HexWireLogCard(
                 entries = usbHexLog,
                 onClear = onClearHexLog
+            )
+        }
+
+        item {
+            LiveMonospaceLogCard(
+                title = "Live Session Log",
+                logLines = appLogLines,
+                placeholderText = "USB enumeration, mode switching, and NOKI/NOKV telemetry logs appear here.",
+                clipboardLabel = "Lumia Probe Session Log",
+                onClear = onClearHexLog,
+                testTagPrefix = "probe_live_log"
             )
         }
     }
@@ -1004,6 +1033,8 @@ private fun DryRunScreen(
     isRunningDryRun: Boolean,
     dryRunTicket: DryRunTicket?,
     dryRunError: String?,
+    appLogLines: List<String>,
+    onClearLog: () -> Unit,
     onPickFfu: () -> Unit,
     onReRunDryRun: () -> Unit,
     onProceedToFlash: () -> Unit
@@ -1132,6 +1163,16 @@ private fun DryRunScreen(
                 }
             }
         }
+        item {
+            LiveMonospaceLogCard(
+                title = "Dry Run Session Log",
+                logLines = appLogLines,
+                placeholderText = "Pick a .ffu file to stream-parse headers and inspect Platform ID compatibility.",
+                clipboardLabel = "Lumia Dry Run Log",
+                onClear = onClearLog,
+                testTagPrefix = "dry_run_live_log"
+            )
+        }
     }
 }
 
@@ -1140,11 +1181,16 @@ private fun DryRunSummaryCard(
     ticket: DryRunTicket,
     onProceedToFlash: () -> Unit
 ) {
-    val statusColor = if (ticket.isReadyToFlash) TelemetryGreen else TelemetryAmber
+    val isPlatformMismatch = !ticket.isPlatformMatched && ticket.phoneUsbDeviceName != "NONE" && ticket.phonePlatformId.isNotBlank() && !ticket.phonePlatformId.startsWith("UNKNOWN")
+    val statusColor = when {
+        ticket.isReadyToFlash -> TelemetryGreen
+        isPlatformMismatch -> TelemetryRed
+        else -> TelemetryAmber
+    }
 
     Card(
         colors = CardDefaults.cardColors(containerColor = LumiaSurfaceElevated),
-        border = BorderStroke(1.dp, statusColor),
+        border = BorderStroke(if (isPlatformMismatch) 2.dp else 1.dp, statusColor),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("dry_run_summary_card")
@@ -1156,13 +1202,15 @@ private fun DryRunSummaryCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = if (ticket.isReadyToFlash) {
-                        "DRY RUN VERIFIED: FFU MATCHES PHONE"
-                    } else {
-                        "DRY RUN PARSED (FLASH LOCKED UNTIL MATCHED)"
+                    text = when {
+                        ticket.isReadyToFlash -> "DRY RUN VERIFIED: FFU MATCHES PHONE"
+                        isPlatformMismatch -> "PLATFORM ID MISMATCH — FLASH BLOCKED"
+                        else -> "DRY RUN PARSED (FLASH LOCKED UNTIL MATCHED)"
                     },
                     style = MaterialTheme.typography.titleMedium,
-                    color = statusColor
+                    fontWeight = FontWeight.Bold,
+                    color = statusColor,
+                    modifier = Modifier.weight(1f)
                 )
                 if (ticket.isReadyToFlash) {
                     Button(
@@ -1176,26 +1224,31 @@ private fun DryRunSummaryCard(
             }
 
             if (ticket.mismatchOrBlockerReason != null) {
+                val warnColor = if (isPlatformMismatch) TelemetryRed else TelemetryAmber
                 Surface(
-                    color = TelemetryAmber.copy(alpha = 0.14f),
+                    color = warnColor.copy(alpha = 0.16f),
                     shape = RoundedCornerShape(6.dp),
-                    border = BorderStroke(1.dp, TelemetryAmber)
+                    border = BorderStroke(1.5.dp, warnColor),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("dry_run_blocker_banner")
                 ) {
                     Row(
-                        modifier = Modifier.padding(10.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.Top
                     ) {
                         Icon(
                             imageVector = Icons.Default.Warning,
                             contentDescription = "Warning",
-                            tint = TelemetryAmber,
-                            modifier = Modifier.size(18.dp)
+                            tint = warnColor,
+                            modifier = Modifier.size(20.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = ticket.mismatchOrBlockerReason,
                             style = MaterialTheme.typography.bodySmall,
-                            color = TelemetryAmber
+                            fontWeight = if (isPlatformMismatch) FontWeight.Bold else FontWeight.Normal,
+                            color = warnColor
                         )
                     }
                 }
@@ -1208,7 +1261,7 @@ private fun DryRunSummaryCard(
                     border = BorderStroke(1.dp, TelemetryRed)
                 ) {
                     Text(
-                        text = "LOW BATTERY WARNING: Phone charge level is ${ticket.phoneChargePercent}%. Charge the Lumia battery above 25% before flashing.",
+                        text = "LOW BATTERY WARNING: Phone charge level is ${ticket.phoneChargePercent}%. Charge the Lumia battery above 50% before flashing.",
                         style = MaterialTheme.typography.bodySmall,
                         color = TelemetryRed,
                         modifier = Modifier.padding(10.dp)
@@ -1216,7 +1269,7 @@ private fun DryRunSummaryCard(
                 }
             }
 
-            TelemetryKeyValue("FFU Platform ID", ticket.ffuPlatformId)
+            TelemetryKeyValue("FFU Platform ID(s)", ticket.ffuPlatformId)
             TelemetryKeyValue("Phone Platform ID", ticket.phonePlatformId)
             TelemetryKeyValue("FFU Firmware Version", ticket.ffuFirmwareVersion ?: "N/A")
             TelemetryKeyValue("FFU Total Size", "${ticket.ffuTotalSize} B (${"%.2f".format(ticket.ffuTotalSize / (1024.0 * 1024.0))} MB)")
@@ -1279,10 +1332,65 @@ private fun FlashScreen(
     confirmText: String,
     onConfirmTextChange: (String) -> Unit,
     telemetry: FlashServiceTelemetry,
+    appLogLines: List<String>,
+    onClearLog: () -> Unit,
     onExecuteFlash: () -> Unit,
+    onCancelFlash: () -> Unit,
     onShareLogs: () -> Unit
 ) {
     val isTypedConfirmed = confirmText == "FLASH"
+    var showFlashConfirmDialog by remember { mutableStateOf(false) }
+
+    if (showFlashConfirmDialog && dryRunTicket != null) {
+        AlertDialog(
+            onDismissRequest = { showFlashConfirmDialog = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.Warning,
+                    contentDescription = "FFU Flash Warning",
+                    tint = TelemetryRed
+                )
+            },
+            title = { Text("Confirm UEFI FFU Flash", color = TelemetryRed) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Flashing '${dryRunTicket.ffuDisplayName}' will ERASE and OVERWRITE the Lumia OS partitions on your phone.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TelemetryRed
+                    )
+                    Text(
+                        text = "• Verified Platform ID: ${dryRunTicket.phonePlatformId}\n" +
+                            "• Ensure Lumia battery is above 50% (reported: ${dryRunTicket.phoneChargePercent?.let { "$it%" } ?: "Unknown"})\n" +
+                            "• Do NOT unplug USB OTG during transfer. Keep screen on.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showFlashConfirmDialog = false
+                        onExecuteFlash()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = TelemetryRed),
+                    modifier = Modifier.testTag("confirm_ffu_flash_dialog_button")
+                ) {
+                    Text("START FLASH", color = Color.White, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showFlashConfirmDialog = false },
+                    modifier = Modifier.testTag("cancel_ffu_flash_dialog_button")
+                ) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -1322,7 +1430,7 @@ private fun FlashScreen(
                                     Text(
                                         text = "Reason: ${dryRunTicket.mismatchOrBlockerReason}",
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = TextSecondary
+                                        color = if (!dryRunTicket.isPlatformMatched) TelemetryRed else TextSecondary
                                     )
                                 }
                             }
@@ -1349,7 +1457,7 @@ private fun FlashScreen(
                     )
 
                     Button(
-                        onClick = onExecuteFlash,
+                        onClick = { showFlashConfirmDialog = true },
                         enabled = isFlashUnlocked && isTypedConfirmed && !telemetry.isFlashing,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = TelemetryGreen,
@@ -1364,6 +1472,21 @@ private fun FlashScreen(
                             text = stringResource(R.string.flash_execute_btn),
                             style = MaterialTheme.typography.labelLarge
                         )
+                    }
+
+                    if (telemetry.isFlashing) {
+                        OutlinedButton(
+                            onClick = onCancelFlash,
+                            border = BorderStroke(1.5.dp, TelemetryRed),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("cancel_flash_between_blocks_button")
+                        ) {
+                            Icon(Icons.Default.Cancel, contentDescription = null, tint = TelemetryRed, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Cancel Flash (Between Blocks)", color = TelemetryRed, fontWeight = FontWeight.SemiBold)
+                        }
                     }
                 }
             }
@@ -1460,12 +1583,25 @@ private fun FlashScreen(
                 }
             }
         }
+
+        item {
+            LiveMonospaceLogCard(
+                title = "UEFI FFU Flash Live Log",
+                logLines = appLogLines,
+                placeholderText = "Live NOKXFS / NOKF / NOKR streaming telemetry appears here.",
+                clipboardLabel = "Lumia FFU Flash Log",
+                onClear = if (!telemetry.isFlashing) onClearLog else null,
+                testTagPrefix = "flash_live_log"
+            )
+        }
     }
 }
 
 @Composable
 private fun AboutScreen(
     logFilePath: String,
+    appLogLines: List<String>,
+    onClearLog: () -> Unit,
     onShareLogs: () -> Unit
 ) {
     LazyColumn(
@@ -1538,6 +1674,17 @@ private fun AboutScreen(
                     }
                 }
             }
+        }
+
+        item {
+            LiveMonospaceLogCard(
+                title = "Full Session Log",
+                logLines = appLogLines,
+                placeholderText = "Session log lines appear here.",
+                clipboardLabel = "Lumia FFU Flasher Session Log",
+                onClear = onClearLog,
+                testTagPrefix = "about_live_log"
+            )
         }
     }
 }
