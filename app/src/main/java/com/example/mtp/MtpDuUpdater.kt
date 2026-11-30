@@ -655,7 +655,7 @@ class MtpDuUpdater(
         carryOver: ByteArray? = null
     ): ContainerPacket {
         val maxPkt = transport.maxInPacketSize.coerceAtLeast(64)
-        val bufSize = ((16384 + maxPkt - 1) / maxPkt) * maxPkt
+        val bufSize = ((MAX_USBFS_BULK_BYTES / maxPkt).coerceAtLeast(1) * maxPkt).coerceAtMost(MAX_USBFS_BULK_BYTES)
         val buf = ByteArray(bufSize)
         val acc = ByteArrayOutputStream(64)
         if (carryOver != null && carryOver.isNotEmpty()) {
@@ -894,7 +894,8 @@ class MtpDuUpdater(
 
     companion object {
         const val MTP_HEADER_SIZE = 12
-        const val STREAM_CHUNK_BYTES = 256 * 1024 // 256 KB chunks (within 64 KB–512 KB spec)
+        const val MAX_USBFS_BULK_BYTES = 16_384 // Android usbfs 16 KB per bulkTransfer() limit
+        const val STREAM_CHUNK_BYTES = MAX_USBFS_BULK_BYTES // Strictly <= 16,384 bytes per bulkTransfer() call
         const val DEFAULT_TIMEOUT_MS = 10_000
         const val CHUNK_OUT_TIMEOUT_MS = 30_000
         const val RESPONSE_TIMEOUT_MS = 60_000

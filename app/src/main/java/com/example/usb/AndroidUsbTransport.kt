@@ -93,43 +93,135 @@ class AndroidUsbConnection(
         private set
 
     /**
-     * Original C#: `USBPipe.Write(byte[] buffer, int offset, int length)` in `WinUSBNet/USBPipe.cs`
-     * Note: `UsbDeviceConnection.bulkTransfer` on Android splits large buffers internally on modern kernels,
-     * but chunking writes at 16 KB..64 KB (or sending contiguous blocks up to max transfer) ensures compatibility across USB OTG controllers.
-     * IMPORTANT: In Nokia UEFI Flash protocol, each command packet (including `SendFfuPayloadV1` / `V2`) is a single logical transfer.
-     * Android's `bulkTransfer(endpoint, buffer, offset, length, timeout)` passes the buffer directly to `usbdevfs` which handles scatter-gather up to several megabytes on Android 14 (Pixel 6a).
+     * Writes [length] bytes starting at [startOffset] over [outEndpoint], NEVER passing more than
+     * [MAX_BULK_TRANSFER_BYTES] (16,384 bytes) in a single [UsbDeviceConnection.bulkTransfer] call.
+     *
+     * Uses the Android API 18+ `bulkTransfer(endpoint, buffer, offset, length, timeout)` overload
+     * and retries any slice returning `<= 0` up to [MAX_SLICE_RETRIES] (3) times before throwing.
      */
-    fun writePipe(buffer: ByteArray, offset: Int = 0, length: Int = buffer.size, timeoutMs: Int = 15000) {
-        val snapLen = length.coerceAtMost(16)
+    fun writeBulkChunked(
+        outEndpoint: UsbEndpoint,
+        data: ByteArray,
+        length: Int = data.size,
+        timeoutMs: Int = 15000,
+        startOffset: Int = 0
+    ): Int {
+        val snapLen = length.coerceAtMost(16).coerceAtLeast(0)
         val snap = ByteArray(snapLen)
-        System.arraycopy(buffer, offset, snap, 0, snapLen)
+        if (snapLen > 0) {
+            System.arraycopy(data, startOffset, snap, 0, snapLen)
+        }
         lastWrittenBytes = snap
 
-        val transferred = connection.bulkTransfer(outputEndpoint, buffer, offset, length, timeoutMs)
-        if (transferred < 0 || transferred != length) {
-            val hexPreview = HexConverter.convertHexToString(snap, "")
-            throw WPinternalsException(
-                "Failed to write to pipe: $hexPreview",
-                "Transferred $transferred of $length bytes on OUT endpoint 0x${String.format("%02X", outputEndpoint.address)}",
-                lastCommandHex = hexPreview
-            )
+        return writeBulkChunkedInternal(
+            data = data,
+            startOffset = startOffset,
+            length = length,
+            maxChunkBytes = MAX_BULK_TRANSFER_BYTES,
+            maxRetries = MAX_SLICE_RETRIES,
+            onError = { sliceOffset, sliceLen, lastResult, totalWritten ->
+                val hexPreview = HexConverter.convertHexToString(snap, "")
+                throw WPinternalsException(
+                    "Failed to write to pipe: $hexPreview",
+                    "bulkTransfer returned $lastResult for slice ($sliceLen B at offset $sliceOffset; " +
+                        "wrote $totalWritten of $length B) on OUT endpoint 0x${String.format("%02X", outEndpoint.address)}",
+                    lastCommandHex = hexPreview
+                )
+            }
+        ) { buf, off, sliceLen ->
+            connection.bulkTransfer(outEndpoint, buf, off, sliceLen, timeoutMs)
         }
     }
 
     /**
+     * Original C#: `USBPipe.Write(byte[] buffer, int offset, int length)` in `WinUSBNet/USBPipe.cs`
+     * Delegates every write (including 917,536-byte FFU Combined Headers and 2,359,296-byte
+     * `NOKX` / `ProtocolSyncV2` payload chunks) to [writeBulkChunked] (<= 16,384 bytes per `bulkTransfer`).
+     */
+    fun writePipe(buffer: ByteArray, offset: Int = 0, length: Int = buffer.size, timeoutMs: Int = 15000) {
+        writeBulkChunked(
+            outEndpoint = outputEndpoint,
+            data = buffer,
+            length = length,
+            timeoutMs = timeoutMs,
+            startOffset = offset
+        )
+    }
+
+    /**
      * Original C#: `USBPipe.Read(byte[] buffer, int offset, int length)` in `WinUSBNet/USBPipe.cs`
+     * Caps each individual `bulkTransfer` IN call at [MAX_BULK_TRANSFER_BYTES] (16,384 bytes)
+     * and loops while full 16 KB slices are received and more buffer space remains.
      */
     fun readPipe(buffer: ByteArray, offset: Int = 0, length: Int = buffer.size, timeoutMs: Int = 15000): Int {
-        val readCount = connection.bulkTransfer(inputEndpoint, buffer, offset, length, timeoutMs)
-        if (readCount < 0) {
-            val lastHex = lastWrittenBytes?.let { HexConverter.convertHexToString(it, "") }
-            throw WPinternalsException(
-                "Failed to read from pipe.",
-                "bulkTransfer returned $readCount on IN endpoint 0x${String.format("%02X", inputEndpoint.address)}",
-                lastCommandHex = lastHex
+        var totalRead = 0
+        while (totalRead < length) {
+            val sliceLen = minOf(MAX_BULK_TRANSFER_BYTES, length - totalRead)
+            val readCount = connection.bulkTransfer(
+                inputEndpoint,
+                buffer,
+                offset + totalRead,
+                sliceLen,
+                timeoutMs
             )
+            if (readCount < 0) {
+                if (totalRead > 0) break
+                val lastHex = lastWrittenBytes?.let { HexConverter.convertHexToString(it, "") }
+                throw WPinternalsException(
+                    "Failed to read from pipe.",
+                    "bulkTransfer returned $readCount on IN endpoint 0x${String.format("%02X", inputEndpoint.address)}",
+                    lastCommandHex = lastHex
+                )
+            }
+            totalRead += readCount
+            // Short packet or 0-byte read terminates the logical USB bulk IN transfer
+            if (readCount < sliceLen) break
         }
-        return readCount
+        return totalRead
+    }
+
+    companion object {
+        const val MAX_BULK_TRANSFER_BYTES = 16_384 // Android usbfs MAX_USBFS_BUFFER_SIZE (16 KB)
+        const val MAX_SLICE_RETRIES = 3
+
+        internal inline fun writeBulkChunkedInternal(
+            data: ByteArray,
+            startOffset: Int = 0,
+            length: Int = data.size - startOffset,
+            maxChunkBytes: Int = MAX_BULK_TRANSFER_BYTES,
+            maxRetries: Int = MAX_SLICE_RETRIES,
+            onError: (sliceOffset: Int, sliceLen: Int, lastResult: Int, totalWritten: Int) -> Nothing,
+            transferSlice: (buffer: ByteArray, offset: Int, sliceLen: Int) -> Int
+        ): Int {
+            if (length == 0) {
+                var attempts = 0
+                var res = -1
+                while (attempts <= maxRetries) {
+                    res = transferSlice(data, startOffset, 0)
+                    if (res >= 0) return 0
+                    attempts++
+                }
+                onError(startOffset, 0, res, 0)
+            }
+
+            var written = 0
+            while (written < length) {
+                val sliceOffset = startOffset + written
+                val sliceLen = minOf(maxChunkBytes, length - written)
+                var attempts = 0
+                var transferred = -1
+                while (attempts <= maxRetries) {
+                    transferred = transferSlice(data, sliceOffset, sliceLen)
+                    if (transferred > 0) break
+                    attempts++
+                }
+                if (transferred <= 0) {
+                    onError(sliceOffset, sliceLen, transferred, written)
+                }
+                written += transferred
+            }
+            return written
+        }
     }
 
     /**

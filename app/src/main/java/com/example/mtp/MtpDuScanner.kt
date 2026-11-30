@@ -41,11 +41,35 @@ class AndroidMtpBulkTransport(
         get() = bulkOutEndpoint.maxPacketSize.coerceAtLeast(64)
 
     override fun bulkOut(buffer: ByteArray, length: Int, timeoutMs: Int): Int {
-        return connection.bulkTransfer(bulkOutEndpoint, buffer, length, timeoutMs)
+        if (length == 0) {
+            return connection.bulkTransfer(bulkOutEndpoint, buffer, 0, 0, timeoutMs)
+        }
+        var written = 0
+        while (written < length) {
+            val sliceLen = minOf(MAX_USBFS_BULK_BYTES, length - written)
+            var attempts = 0
+            var transferred = -1
+            while (attempts <= MAX_SLICE_RETRIES) {
+                transferred = connection.bulkTransfer(bulkOutEndpoint, buffer, written, sliceLen, timeoutMs)
+                if (transferred > 0) break
+                attempts++
+            }
+            if (transferred <= 0) {
+                return if (written > 0) written else transferred
+            }
+            written += transferred
+        }
+        return written
     }
 
     override fun bulkIn(buffer: ByteArray, length: Int, timeoutMs: Int): Int {
-        return connection.bulkTransfer(bulkInEndpoint, buffer, length, timeoutMs)
+        val cappedLen = minOf(MAX_USBFS_BULK_BYTES, length)
+        return connection.bulkTransfer(bulkInEndpoint, buffer, 0, cappedLen, timeoutMs)
+    }
+
+    companion object {
+        private const val MAX_USBFS_BULK_BYTES = 16_384
+        private const val MAX_SLICE_RETRIES = 3
     }
 
     override fun close() {
