@@ -92,6 +92,8 @@ import com.example.ui.theme.TelemetryRed
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextSecondary
 import com.example.usb.UsbDeviceSummary
+import com.example.usb.UsbOtgChargeMode
+import com.example.usb.UsbOtgPowerState
 import com.example.util.AppLogger
 import com.example.util.HexExchangeEntry
 
@@ -125,6 +127,7 @@ fun MainScreen(
     val flashConfirmText by viewModel.flashConfirmText.collectAsStateWithLifecycle()
     val flashTelemetry by viewModel.flashTelemetry.collectAsStateWithLifecycle()
     val selectedInterfaceByDevice by viewModel.selectedInterfaceByDevice.collectAsStateWithLifecycle()
+    val usbOtgPowerState by viewModel.usbOtgPowerState.collectAsStateWithLifecycle()
 
     val isFlashUnlocked = viewModel.isFlashUnlocked(
         ticket = dryRunTicket,
@@ -311,9 +314,13 @@ fun MainScreen(
                             selectedInterfaceByDevice = selectedInterfaceByDevice,
                             probeResult = probeResult,
                             isProbing = isProbing,
+                            usbOtgPowerState = usbOtgPowerState,
                             usbHexLog = usbHexLog,
                             appLogLines = appLogLines,
                             onScanUsb = { viewModel.scanUsbDevices() },
+                            onToggleUsbCharging = { viewModel.setUsbChargingEnabled(it) },
+                            onSelectUsbChargeMode = { viewModel.selectUsbChargeMode(it) },
+                            onRefreshUsbPower = { viewModel.refreshUsbPowerStatus() },
                             onSelectInterface = { deviceName, interfaceId ->
                                 viewModel.selectUsbInterface(deviceName, interfaceId)
                             },
@@ -370,6 +377,10 @@ fun MainScreen(
                         FlasherTab.CAB_PROBE -> CabProbeScreen(
                             cabProbeHolder = viewModel.cabProbeHolder,
                             connectedDevices = connectedDevices,
+                            usbOtgPowerState = usbOtgPowerState,
+                            onToggleUsbCharging = { viewModel.setUsbChargingEnabled(it) },
+                            onSelectUsbChargeMode = { viewModel.selectUsbChargeMode(it) },
+                            onRefreshUsbPower = { viewModel.refreshUsbPowerStatus() },
                             onScanUsb = { viewModel.scanUsbDevices() },
                             onPickCabFolder = onPickCabFolder,
                             onPickCabFiles = onPickCabFiles,
@@ -439,9 +450,13 @@ private fun ProbeScreen(
     selectedInterfaceByDevice: Map<String, Int?>,
     probeResult: ProbeResult?,
     isProbing: Boolean,
+    usbOtgPowerState: UsbOtgPowerState,
     usbHexLog: List<HexExchangeEntry>,
     appLogLines: List<String>,
     onScanUsb: () -> Unit,
+    onToggleUsbCharging: (Boolean) -> Unit,
+    onSelectUsbChargeMode: (UsbOtgChargeMode) -> Unit,
+    onRefreshUsbPower: () -> Unit,
     onSelectInterface: (String, Int?) -> Unit,
     onRequestPermission: (UsbDeviceSummary) -> Unit,
     onRunProbe: (UsbDeviceSummary) -> Unit,
@@ -556,6 +571,16 @@ private fun ProbeScreen(
                     }
                 }
             }
+        }
+
+        item {
+            UsbOtgPowerControlCard(
+                powerState = usbOtgPowerState,
+                onToggleChargingEnabled = onToggleUsbCharging,
+                onSelectChargeMode = onSelectUsbChargeMode,
+                onRefreshStatus = onRefreshUsbPower,
+                testTagPrefix = "probe_usb_power"
+            )
         }
 
         if (connectedDevices.isEmpty()) {

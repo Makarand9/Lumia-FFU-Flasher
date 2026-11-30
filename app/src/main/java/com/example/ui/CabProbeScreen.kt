@@ -75,18 +75,24 @@ import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.usb.UsbDeviceSummary
+import com.example.usb.UsbOtgChargeMode
+import com.example.usb.UsbOtgPowerState
 
 /**
  * Full "Lumia CAB Updater (Android iutool)" screen over MTP 1.1 (`MtpDuDeviceService`):
  * - 1. Probe Device (Read-Only) — intact Step 1 MTP 1.1 scanner
  * - 2. Clean Staging (0x9412)
  * - 3. Push CABs & Start Update (0x9413 with ZLP + 0x9411)
- * Supports Folder of CABs, Multiple .cab Files, and .zip Packages.
+ * Supports Folder of CABs, Multiple .cab Files, .zip Packages, and Universal Online CAB Packs.
  */
 @Composable
 fun CabProbeScreen(
     cabProbeHolder: CabProbeStateHolder,
     connectedDevices: List<UsbDeviceSummary>,
+    usbOtgPowerState: UsbOtgPowerState = UsbOtgPowerState(),
+    onToggleUsbCharging: (Boolean) -> Unit = {},
+    onSelectUsbChargeMode: (UsbOtgChargeMode) -> Unit = {},
+    onRefreshUsbPower: () -> Unit = {},
     onScanUsb: () -> Unit,
     onPickCabFolder: () -> Unit,
     onPickCabFiles: () -> Unit,
@@ -295,6 +301,17 @@ fun CabProbeScreen(
                     }
                 }
             }
+        }
+
+        // 1b. Connected Device Charging (USB OTG) Switch & Trickle-Charge Control
+        item {
+            UsbOtgPowerControlCard(
+                powerState = usbOtgPowerState,
+                onToggleChargingEnabled = onToggleUsbCharging,
+                onSelectChargeMode = onSelectUsbChargeMode,
+                onRefreshStatus = onRefreshUsbPower,
+                testTagPrefix = "cab_usb_power"
+            )
         }
 
         // 2. Download CAB Pack (Universal Online) Card

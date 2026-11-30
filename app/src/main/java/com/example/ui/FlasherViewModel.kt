@@ -14,6 +14,9 @@ import com.example.service.FfuFlashForegroundService
 import com.example.service.FlashServiceTelemetry
 import com.example.usb.AndroidUsbTransport
 import com.example.usb.UsbDeviceSummary
+import com.example.usb.UsbOtgChargeMode
+import com.example.usb.UsbOtgPowerController
+import com.example.usb.UsbOtgPowerState
 import com.example.util.AppLogger
 import com.example.util.HexExchangeEntry
 import kotlinx.coroutines.Dispatchers
@@ -39,12 +42,17 @@ enum class FlasherTab {
 class FlasherViewModel(application: Application) : AndroidViewModel(application) {
 
     val usbTransport = AndroidUsbTransport(application.applicationContext)
+    val usbOtgPowerController = UsbOtgPowerController(application.applicationContext)
     val orchestrator = LumiaFlashOrchestrator(application.applicationContext, usbTransport)
     val emergencyHolder = EmergencyStateHolder(application, viewModelScope, usbTransport)
     val cabProbeHolder = CabProbeStateHolder(application, viewModelScope, usbTransport)
 
+    private val _usbOtgPowerState = MutableStateFlow(UsbOtgPowerState())
+    val usbOtgPowerState: StateFlow<UsbOtgPowerState> = _usbOtgPowerState.asStateFlow()
+
     init {
         AppLogger.init(application.applicationContext)
+        refreshUsbPowerStatus()
     }
 
     private val _selectedTab = MutableStateFlow(FlasherTab.PROBE)
@@ -113,6 +121,43 @@ class FlasherViewModel(application: Application) : AndroidViewModel(application)
 
     fun scanUsbDevices() {
         usbTransport.refreshDevices()
+        refreshUsbPowerStatus()
+    }
+
+    fun refreshUsbPowerStatus() {
+        viewModelScope.launch {
+            val (caps, battery) = withContext(Dispatchers.IO) {
+                Pair(
+                    usbOtgPowerController.probeCapabilities(),
+                    usbOtgPowerController.readHostBatteryTelemetry()
+                )
+            }
+            _usbOtgPowerState.value = _usbOtgPowerState.value.copy(
+                capabilities = caps,
+                hostBattery = battery
+            )
+        }
+    }
+
+    fun setUsbChargingEnabled(enabled: Boolean) {
+        val targetMode = if (enabled) {
+            // Re-enable at default speed (or trickle if user selects Trickle chip directly)
+            UsbOtgChargeMode.DEFAULT
+        } else {
+            UsbOtgChargeMode.DISABLED
+        }
+        selectUsbChargeMode(targetMode)
+    }
+
+    fun selectUsbChargeMode(mode: UsbOtgChargeMode) {
+        if (_usbOtgPowerState.value.isApplying) return
+        _usbOtgPowerState.value = _usbOtgPowerState.value.copy(isApplying = true)
+        viewModelScope.launch {
+            val next = withContext(Dispatchers.IO) {
+                usbOtgPowerController.applyChargeMode(mode, _usbOtgPowerState.value)
+            }
+            _usbOtgPowerState.value = next
+        }
     }
 
     fun onUsbDeviceAttached(device: android.hardware.usb.UsbDevice?) {
