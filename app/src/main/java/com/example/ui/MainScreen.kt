@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.foundation.clickable
 import androidx.compose.material3.AlertDialog
@@ -215,10 +216,23 @@ fun MainScreen(
                             modifier = Modifier.testTag("nav_emergency_tab")
                         )
                         NavigationBarItem(
+                            selected = selectedTab == FlasherTab.CAB_PROBE,
+                            onClick = { viewModel.selectTab(FlasherTab.CAB_PROBE) },
+                            icon = {
+                                Icon(
+                                    Icons.Default.SystemUpdate,
+                                    contentDescription = stringResource(R.string.cab_probe_title),
+                                    tint = if (selectedTab == FlasherTab.CAB_PROBE) LumiaCyan else TextMuted
+                                )
+                            },
+                            label = { Text(stringResource(R.string.nav_cab_probe), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            modifier = Modifier.testTag("nav_cab_probe_tab")
+                        )
+                        NavigationBarItem(
                             selected = selectedTab == FlasherTab.ABOUT,
                             onClick = { viewModel.selectTab(FlasherTab.ABOUT) },
                             icon = { Icon(Icons.Default.Info, contentDescription = stringResource(R.string.nav_about)) },
-                            label = { Text(stringResource(R.string.nav_about)) },
+                            label = { Text(stringResource(R.string.nav_about), maxLines = 1, overflow = TextOverflow.Ellipsis) },
                             modifier = Modifier.testTag("nav_about_tab")
                         )
                     }
@@ -262,6 +276,13 @@ fun MainScreen(
                             icon = { Icon(Icons.Default.Warning, contentDescription = stringResource(R.string.nav_emergency)) },
                             label = { Text(stringResource(R.string.nav_emergency)) },
                             modifier = Modifier.testTag("nav_emergency_rail")
+                        )
+                        NavigationRailItem(
+                            selected = selectedTab == FlasherTab.CAB_PROBE,
+                            onClick = { viewModel.selectTab(FlasherTab.CAB_PROBE) },
+                            icon = { Icon(Icons.Default.SystemUpdate, contentDescription = stringResource(R.string.cab_probe_title)) },
+                            label = { Text(stringResource(R.string.nav_cab_probe)) },
+                            modifier = Modifier.testTag("nav_cab_probe_rail")
                         )
                         NavigationRailItem(
                             selected = selectedTab == FlasherTab.ABOUT,
@@ -332,6 +353,12 @@ fun MainScreen(
                             onPickProgrammerFile = onPickEmergencyProgrammerFile,
                             onPickPayloadFile = onPickEmergencyPayloadFile,
                             onShareLogs = onShareLogFile
+                        )
+
+                        FlasherTab.CAB_PROBE -> CabProbeScreen(
+                            cabProbeHolder = viewModel.cabProbeHolder,
+                            connectedDevices = connectedDevices,
+                            onScanUsb = { viewModel.scanUsbDevices() }
                         )
 
                         FlasherTab.ABOUT -> AboutScreen(
