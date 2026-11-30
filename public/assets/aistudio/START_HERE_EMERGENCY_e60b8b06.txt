@@ -1,0 +1,33 @@
+EMERGENCY MODE (QUALCOMM 9008) REFERENCE PACK - from WPinternals (MIT, (c) Rene Lergner)
+=======================================================================================
+Everything is in one flat folder. Files are unmodified copies, except Emergency_flow_excerpts.txt (line ranges).
+
+TWO EMERGENCY PATHS IN THE SOURCE (which one a phone uses depends on the phone; NOT yet verified per model)
+ A) "Download + Flasher" path (older Spec A phones, e.g. MSM8960 family; thor2: -hexfile + -mbnfile -orig_gpt)
+    9008 -> QualcommDownload.GetRKH -> pick a matching loader (QualcommLoader) -> SendToPhoneMemory(0x2A000000)
+    -> StartBootloader(0x2A000000) -> phone re-appears in Flash mode -> QualcommFlasher: Hello, SetSecurityMode(0),
+    OpenPartition(0x21), Flash(...) , Reboot.  See TestCode_RecoverBadGPT_example.cs (best short example).
+ B) "Sahara + Firehose" path (newer phones; thor2: -hexfile .ede/.edp -edfile .edp)
+    QualcommSahara.Handshake / GetRKH / LoadProgrammer(programmer) -> QualcommFirehose.SendEdPayload / Reset.
+
+FILES
+ QualcommSerial.cs   transport + framing + CRC16 (uses a Windows serial port: must be rewritten over Android USB bulk pipes)
+ QualcommDownload.cs, QualcommFlasher.cs   path A
+ QualcommSahara*.cs, QualcommFirehose.cs   path B
+ QualcommLoader.cs, QualcommPartition.cs   parse programmer/loader files and match them by Root Key Hash
+ EmergencyFileEntry.cs   how the original stores programmer (.hex/.ede) and payload (.edp) per phone
+ GPT.cs   partition table code used when writing GPT/partitions
+
+FILES YOU MUST SUPPLY (NOT in the source, per phone model / product code)
+ programmer / loader: .hex or .ede ; payload: .edp or .mbn ; plus the phone's .ffu.
+ Using the wrong programmer for your phone's Root Key Hash can fail or damage the phone.
+
+REFERENCE LINKS (found by search; open in a browser)
+ WPinternals source:            https://github.com/ReneLergner/WPinternals
+ WPinternals release notes:     https://github.com/ReneLergner/WPinternals/releases
+ Emergency files (.hex/.mbn/.ede/.edp) by RM type + product code: lumiafirmware.com (listed as the source in the how-to below)
+ Emergency how-to using thor2: https://docs.google.com/document/d/1FdTtfRcR80qnSzjHX1kvTcjMRcoWh8j5hUxw8UM_prE/mobilebasic
+ Which emergency files work for which Lumia: https://docs.google.com/spreadsheets/d/1Aw_G3YN6tE-a42Hhkfcej_nPQHi2hDfRJ7w2LSXF6Gs
+ Lumia 1020 emergency example (hex+mbn): https://virtuallyfun.com/2018/10/04/so-i-picked-up-this-nokia-1020-and-decided-to-downgrade-it-to-windows-8-0/
+ thor2 emergency commands (postmarketOS wiki): https://wiki.postmarketos.org/wiki/Windows_Mobile
+ Generic open-source Sahara/Firehose over USB (BSD-3, libusb, device 05c6:9008): https://github.com/linux-msm/qdl

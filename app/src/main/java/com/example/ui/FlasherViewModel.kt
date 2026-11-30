@@ -27,6 +27,7 @@ enum class FlasherTab {
     PROBE,
     DRY_RUN,
     FLASH,
+    EMERGENCY,
     ABOUT
 }
 
@@ -34,6 +35,7 @@ class FlasherViewModel(application: Application) : AndroidViewModel(application)
 
     val usbTransport = AndroidUsbTransport(application.applicationContext)
     val orchestrator = LumiaFlashOrchestrator(application.applicationContext, usbTransport)
+    val emergencyHolder = EmergencyStateHolder(application, viewModelScope, usbTransport)
 
     init {
         AppLogger.init(application.applicationContext)

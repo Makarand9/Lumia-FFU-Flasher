@@ -139,6 +139,32 @@ object ByteOperations {
     }
 
     /**
+     * Original C#: `ByteOperations.WriteUInt64(byte[] ByteArray, UInt32 Offset, UInt64 Value)` (Little-Endian)
+     */
+    fun writeUInt64(byteArray: ByteArray, offset: Int, value: ULong) {
+        ByteBuffer.wrap(byteArray, offset, 8).order(ByteOrder.LITTLE_ENDIAN).putLong(value.toLong())
+    }
+
+    /**
+     * Original C#: `ByteOperations.ReadGuid(byte[] ByteArray, UInt32 Offset)`
+     * Preserves exact 16-byte on-disk GPT/Windows GUID byte order (`new Guid(GuidBuffer)` / `Guid.ToByteArray()`).
+     */
+    fun readGuidBytes(byteArray: ByteArray, offset: Int): ByteArray {
+        val guidBuffer = ByteArray(0x10)
+        System.arraycopy(byteArray, offset, guidBuffer, 0, 0x10)
+        return guidBuffer
+    }
+
+    /**
+     * Original C#: `ByteOperations.WriteGuid(byte[] ByteArray, UInt32 Offset, Guid Value)`
+     * Writes exact 16-byte GPT/Windows GUID buffer.
+     */
+    fun writeGuidBytes(byteArray: ByteArray, offset: Int, value: ByteArray) {
+        require(value.size == 0x10) { "GUID byte array must be exactly 16 bytes" }
+        System.arraycopy(value, 0, byteArray, offset, 0x10)
+    }
+
+    /**
      * Original C#: `ByteOperations.ReadUInt8(byte[] ByteArray, UInt32 Offset)`
      */
     fun readUInt8(byteArray: ByteArray, offset: Int): UByte {
@@ -161,6 +187,14 @@ object ByteOperations {
      */
     fun findAscii(sourceBuffer: ByteArray, pattern: String): Int? {
         return findPattern(sourceBuffer, 0, null, pattern.toByteArray(StandardCharsets.US_ASCII), null)
+    }
+
+    /**
+     * Original C#: `ByteOperations.FindUnicode(byte[] SourceBuffer, string Pattern)`
+     * Searches for a UTF-16LE encoded string in [sourceBuffer].
+     */
+    fun findUnicode(sourceBuffer: ByteArray, pattern: String): Int? {
+        return findPattern(sourceBuffer, 0, null, pattern.toByteArray(StandardCharsets.UTF_16LE), null)
     }
 
     /**

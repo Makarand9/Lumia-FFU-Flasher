@@ -75,10 +75,72 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                // SAF pickers for Qualcomm 9008 Emergency mode (no hard-coded phone models)
+                val emergencyLoaderFilesLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenMultipleDocuments()
+                ) { uris ->
+                    if (uris.isNotEmpty()) {
+                        viewModel.emergencyHolder.onLoaderFilesPicked(uris)
+                    }
+                }
+                val emergencyLoaderFolderLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenDocumentTree()
+                ) { treeUri ->
+                    if (treeUri != null) {
+                        viewModel.emergencyHolder.onLoaderFolderPicked(treeUri)
+                    }
+                }
+                val emergencyGptLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenDocument()
+                ) { uri ->
+                    if (uri != null) {
+                        viewModel.emergencyHolder.onGptFilePicked(uri)
+                    }
+                }
+                val emergencyFfuLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenDocument()
+                ) { uri ->
+                    if (uri != null) {
+                        viewModel.emergencyHolder.onEmergencyFfuPicked(uri)
+                    }
+                }
+                val emergencyProgrammerLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenDocument()
+                ) { uri ->
+                    if (uri != null) {
+                        viewModel.emergencyHolder.onProgrammerPicked(uri)
+                    }
+                }
+                val emergencyPayloadLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenDocument()
+                ) { uri ->
+                    if (uri != null) {
+                        viewModel.emergencyHolder.onPayloadPicked(uri)
+                    }
+                }
+
                 MainScreen(
                     viewModel = viewModel,
                     onPickFfuFile = {
                         ffuDocumentLauncher.launch(arrayOf("*/*"))
+                    },
+                    onPickEmergencyLoaderFiles = {
+                        emergencyLoaderFilesLauncher.launch(arrayOf("*/*"))
+                    },
+                    onPickEmergencyLoaderFolder = {
+                        emergencyLoaderFolderLauncher.launch(null)
+                    },
+                    onPickEmergencyGptFile = {
+                        emergencyGptLauncher.launch(arrayOf("*/*"))
+                    },
+                    onPickEmergencyFfuFile = {
+                        emergencyFfuLauncher.launch(arrayOf("*/*"))
+                    },
+                    onPickEmergencyProgrammerFile = {
+                        emergencyProgrammerLauncher.launch(arrayOf("*/*"))
+                    },
+                    onPickEmergencyPayloadFile = {
+                        emergencyPayloadLauncher.launch(arrayOf("*/*"))
                     },
                     onShareLogFile = {
                         val shareIntent = viewModel.createShareLogIntent()

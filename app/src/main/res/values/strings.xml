@@ -4,6 +4,7 @@
     <string name="nav_probe">PROBE</string>
     <string name="nav_dry_run">DRY RUN</string>
     <string name="nav_flash">FLASH</string>
+    <string name="nav_emergency">EMERGENCY</string>
     <string name="nav_about">ABOUT</string>
 
     <string name="cd_share_log">Share session log file</string>

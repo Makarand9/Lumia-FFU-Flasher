@@ -1,0 +1,3295 @@
+
+
+=====[ FILE: EmergencyFileEntry.cs ]=====
+﻿// Copyright (c) 2018, Rene Lergner - @Heathcliff74xda
+//
+// Permission is hereby granted, free of charge, to any person obtaining a
+// copy of this software and associated documentation files (the "Software"),
+// to deal in the Software without restriction, including without limitation
+// the rights to use, copy, modify, merge, publish, distribute, sublicense,
+// and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
+
+using System.IO;
+using System.Xml.Serialization;
+using WPinternals.HelperClasses;
+
+namespace WPinternals.Config
+{
+    public class EmergencyFileEntry
+    {
+        public string Type;
+
+        [XmlIgnore]
+        public byte[] RKH;
+        [XmlElement(ElementName = "RKH")]
+        public string RKHAsString
+        {
+            get
+            {
+                return RKH == null ? null : Converter.ConvertHexToString(RKH, "");
+            }
+            set
+            {
+                RKH = value == null ? null : Converter.ConvertStringToHex(value);
+            }
+        }
+
+        public string ProgrammerPath;
+        public string PayloadPath;
+
+        internal bool ProgrammerExists()
+        {
+            return File.Exists(ProgrammerPath);
+        }
+
+        internal bool PayloadExists()
+        {
+            return File.Exists(PayloadPath);
+        }
+    }
+}
+
+
+=====[ FILE: GPT.cs ]=====
+﻿// Copyright (c) 2018, Rene Lergner - @Heathcliff74xda
+//
+// Permission is hereby granted, free of charge, to any person obtaining a
+// copy of this software and associated documentation files (the "Software"),
+// to deal in the Software without restriction, including without limitation
+// the rights to use, copy, modify, merge, publish, distribute, sublicense,
+// and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Xml.Serialization;
+using WPinternals.HelperClasses;
+
+namespace WPinternals
+{
+    [XmlType("Partitions")]
+    public class GPT
+    {
+        private byte[] GPTBuffer;
+        private readonly UInt32 HeaderOffset;
+        private readonly UInt32 HeaderSize;
+        private UInt32 TableOffset;
+        private UInt32 TableSize;
+        private readonly UInt32 PartitionEntrySize;
+        private readonly UInt32 MaxPartitions;
+        internal UInt64 FirstUsableSector;
+        internal UInt64 LastUsableSector;
+        internal bool HasChanged = false;
+
+        [XmlElement("Partition")]
+        public List<Partition> Partitions = [];
+
+        public GPT() // Only for serialization
+        {
+        }
+
+        internal GPT(byte[] GPTBuffer)
+        {
+            this.GPTBuffer = GPTBuffer;
+            UInt32? TempHeaderOffset = ByteOperations.FindAscii(GPTBuffer, "EFI PART");
+            if (TempHeaderOffset == null)
+            {
+                throw new WPinternalsException("Bad GPT", "The GPT read isn't valid. Couldn't find the text \"EFI PART\".");
+            }
+
+            HeaderOffset = (UInt32)TempHeaderOffset;
+            HeaderSize = ByteOperations.ReadUInt32(GPTBuffer, HeaderOffset + 0x0C);
+            TableOffset = HeaderOffset + 0x200;
+            FirstUsableSector = ByteOperations.ReadUInt64(GPTBuffer, HeaderOffset + 0x28);
+            LastUsableSector = ByteOperations.ReadUInt64(GPTBuffer, HeaderOffset + 0x30);
+            MaxPartitions = ByteOperations.ReadUInt32(GPTBuffer, HeaderOffset + 0x50);
+            PartitionEntrySize = ByteOperations.ReadUInt32(GPTBuffer, HeaderOffset + 0x54);
+            TableSize = MaxPartitions * PartitionEntrySize;
+            if ((TableOffset + TableSize) > GPTBuffer.Length)
+            {
+                throw new WPinternalsException("Bad GPT", "The GPT read isn't valid. The sizes defined in the GPT header exceed the provided GPT size.");
+            }
+
+            UInt32 PartitionOffset = TableOffset;
+
+            while (PartitionOffset < (TableOffset + TableSize))
+            {
+                string Name = ByteOperations.ReadUnicodeString(GPTBuffer, PartitionOffset + 0x38, 0x48).TrimEnd([(char)0, ' ']);
+                if (Name.Length == 0)
+                {
+                    break;
+                }
+
+                Partition CurrentPartition = new()
+                {
+                    Name = Name,
+                    FirstSector = ByteOperations.ReadUInt64(GPTBuffer, PartitionOffset + 0x20),
+                    LastSector = ByteOperations.ReadUInt64(GPTBuffer, PartitionOffset + 0x28),
+                    PartitionTypeGuid = ByteOperations.ReadGuid(GPTBuffer, PartitionOffset + 0x00),
+                    PartitionGuid = ByteOperations.ReadGuid(GPTBuffer, PartitionOffset + 0x10),
+                    Attributes = ByteOperations.ReadUInt64(GPTBuffer, PartitionOffset + 0x30)
+                };
+                Partitions.Add(CurrentPartition);
+                PartitionOffset += PartitionEntrySize;
+            }
+
+            HasChanged = false;
+        }
+
+        internal Partition GetPartition(string Name)
+        {
+            return Partitions.Find(p => string.Equals(p.Name, Name, StringComparison.CurrentCultureIgnoreCase));
+        }
+
+        // Magic!
+        // SecureBoot hack for Bootloader Spec A starts here
+        internal byte[] InsertHack()
+        {
+            Partition HackPartition = Partitions.Find(p => p.Name == "HACK");
+            Partition SBL1 = Partitions.Find(p => p.Name == "SBL1");
+            Partition SBL2 = Partitions.Find(p => p.Name == "SBL2");
+
+            if ((SBL1 == null) || (SBL2 == null))
+            {
+                throw new WPinternalsException("Bad GPT", "Can't patch GPT for the Secure Boot hack for Spec A devices. The provided GPT does not include a SBL1 and/or SBL2 partition.");
+            }
+
+            if (HackPartition == null)
+            {
+                HackPartition = new Partition
+                {
+                    Name = "HACK",
+                    Attributes = SBL2.Attributes,
+                    FirstSector = SBL1.LastSector,
+                    LastSector = SBL1.LastSector,
+
+                    PartitionTypeGuid = SBL2.PartitionTypeGuid,
+                    PartitionGuid = SBL2.PartitionGuid
+                };
+
+                Partitions.Add(HackPartition);
+
+                SBL1.LastSector--;
+
+                SBL2.PartitionTypeGuid = new Guid(new byte[] { 0x74, 0x74, 0x74, 0x74, 0x74, 0x74, 0x74, 0x74, 0x74, 0x74, 0x74, 0x74, 0x74, 0x74, 0x74, 0x74 });
+                SBL2.PartitionGuid = new Guid(new byte[] { 0x74, 0x74, 0x74, 0x74, 0x74, 0x74, 0x74, 0x74, 0x74, 0x74, 0x74, 0x74, 0x74, 0x74, 0x74, 0x74 });
+            }
+
+            HasChanged = true;
+
+            return Rebuild();
+        }
+
+        internal byte[] RemoveHack()
+        {
+            Partition HackPartition = Partitions.Find(p => p.Name == "HACK");
+            Partition SBL1 = Partitions.Find(p => p.Name == "SBL1");
+            Partition SBL2 = Partitions.Find(p => p.Name == "SBL2");
+
+            if ((SBL1 == null) || (SBL2 == null))
+            {
+                throw new WPinternalsException("Bad GPT", "Can't un-patch GPT for the Secure Boot hack for Spec A devices. The provided GPT does not include a SBL1 and/or SBL2 partition.");
+            }
+
+            if (HackPartition != null)
+            {
+                SBL2.PartitionTypeGuid = HackPartition.PartitionTypeGuid;
+                SBL2.PartitionGuid = HackPartition.PartitionGuid;
+
+                Partitions.Remove(HackPartition);
+
+                SBL1.LastSector++;
+            }
+
+            HasChanged = true;
+
+            return Rebuild();
+        }
+
+        internal byte[] Rebuild()
+        {
+            if (GPTBuffer == null)
+            {
+                TableSize = 0x4200;
+                TableOffset = 0;
+                GPTBuffer = new byte[TableSize];
+            }
+            else
+            {
+                Array.Clear(GPTBuffer, (int)TableOffset, (int)TableSize);
+            }
+
+            UInt32 PartitionOffset = TableOffset;
+            foreach (Partition CurrentPartition in Partitions)
+            {
+                ByteOperations.WriteGuid(GPTBuffer, PartitionOffset + 0x00, CurrentPartition.PartitionTypeGuid);
+                ByteOperations.WriteGuid(GPTBuffer, PartitionOffset + 0x10, CurrentPartition.PartitionGuid);
+                ByteOperations.WriteUInt64(GPTBuffer, PartitionOffset + 0x20, CurrentPartition.FirstSector);
+                ByteOperations.WriteUInt64(GPTBuffer, PartitionOffset + 0x28, CurrentPartition.LastSector);
+                ByteOperations.WriteUInt64(GPTBuffer, PartitionOffset + 0x30, CurrentPartition.Attributes);
+                ByteOperations.WriteUnicodeString(GPTBuffer, PartitionOffset + 0x38, CurrentPartition.Name, 0x48);
+
+                PartitionOffset += PartitionEntrySize;
+            }
+
+            ByteOperations.WriteUInt32(GPTBuffer, HeaderOffset + 0x58, ByteOperations.CRC32(GPTBuffer, TableOffset, TableSize));
+            ByteOperations.WriteUInt32(GPTBuffer, HeaderOffset + 0x10, 0);
+            ByteOperations.WriteUInt32(GPTBuffer, HeaderOffset + 0x10, ByteOperations.CRC32(GPTBuffer, HeaderOffset, HeaderSize));
+
+            return GPTBuffer;
+        }
+
+        internal void MergePartitionsFromFile(string Path, bool RoundToChunks)
+        {
+            MergePartitions(File.ReadAllText(Path), RoundToChunks);
+        }
+
+        internal void MergePartitionsFromStream(Stream Partitions, bool RoundToChunks)
+        {
+            using TextReader tr = new StreamReader(Partitions);
+            MergePartitions(tr.ReadToEnd(), RoundToChunks);
+        }
+
+        internal void MergePartitions(string Xml, bool RoundToChunks, ZipArchive Archive = null)
+        {
+            GPT GptToMerge;
+            if (Xml == null)
+            {
+                GptToMerge = new GPT();
+            }
+            else
+            {
+                XmlSerializer x = new(typeof(GPT), "");
+                MemoryStream s = new(System.Text.Encoding.ASCII.GetBytes(Xml));
+                GptToMerge = (GPT)x.Deserialize(s);
+                s.Dispose();
+            }
+
+            if (Archive != null)
+            {
+                foreach (Partition NewPartition in GptToMerge.Partitions)
+                {
+                    ZipArchiveEntry Entry = Archive.Entries.FirstOrDefault(e => string.Equals(e.Name, NewPartition.Name, StringComparison.CurrentCultureIgnoreCase) || e.Name.StartsWith(NewPartition.Name + ".", true, System.Globalization.CultureInfo.GetCultureInfo("en-US")));
+                    if (Entry == null)
+                    {
+                        // There is a partition entry in the xml, but this partition is not present in the archive.
+
+                        Partition OldPartition = GetPartition(NewPartition.Name);
+                        if (OldPartition == null)
+                        {
+                            // The partition entry in the xml is also not present in the current partition table.
+                            // It must have a know position and length.
+
+                            if (NewPartition.LastSector == 0)
+                            {
+                                throw new WPinternalsException("Unknown length for partition \"" + NewPartition.Name + "\". The last sector property is set to 0 and the partition doesn't exist on the device currently.");
+                            }
+                        }
+                        else
+                        {
+                            // The partition entry in the xml is also present in the current partition table.
+                            // But since the partition is not present in the archive, the partition cannot be relocated.
+                            // If the location of the new partition is specified, it must be the same as the current partition.
+
+                            if ((NewPartition.FirstSector != 0) && (NewPartition.FirstSector != OldPartition.FirstSector))
+                            {
+                                throw new WPinternalsException("Incorrect location for partition \"" + NewPartition.Name + "\". A partition defined in the xml file got its boundaries updated, but as the partition isn't provided in the archive, it is not possible to relocate it.");
+                            }
+
+                            if ((NewPartition.LastSector != 0) && (NewPartition.LastSector != OldPartition.LastSector))
+                            {
+                                throw new WPinternalsException("Incorrect length for partition \"" + NewPartition.Name + "\". A partition defined in the xml file got its boundaries updated, but as the partition isn't provided in the archive, it is not possible to relocate it.");
+                            }
+
+                            NewPartition.FirstSector = OldPartition.FirstSector;
+                            NewPartition.LastSector = OldPartition.LastSector;
+                        }
+                    }
+                    else
+                    {
+                        // The partition in the xml is also present in the archive.
+                        // If the length is specified in the xml, it must match the file in the archive.
+
+                        ulong StreamLengthInSectors = (ulong)Entry.Length / 0x200;
+                        using (DecompressedStream DecompressedStream = new(Entry.Open()))
+                        {
+                            try
+                            {
+                                StreamLengthInSectors = (ulong)DecompressedStream.Length / 0x200;
+                            }
+                            catch (Exception ex)
+                            {
+                                LogFile.LogException(ex, LogType.FileOnly);
+                            }
+                        }
+
+                        if (NewPartition.LastSector == 0)
+                        {
+                            NewPartition.SizeInSectors = StreamLengthInSectors;
+                        }
+                        else
+                        {
+                            if (NewPartition.SizeInSectors != StreamLengthInSectors)
+                            {
+                                throw new WPinternalsException("Inconsistent length specified for partition \"" + NewPartition.Name + "\". The provided partition in the archive does not match the length specified in the xml file.");
+                            }
+                        }
+                    }
+                }
+            }
+            else
+            {
+                foreach (Partition NewPartition in GptToMerge.Partitions)
+                {
+                    // This is a partition entry in the xml, and there is no archive.
+
+                    Partition OldPartition = GetPartition(NewPartition.Name);
+                    if (OldPartition == null)
+                    {
+                        // The partition entry in the xml is also not present in the current partition table.
+                        // It must have a known position and length.
+
+                        if (NewPartition.LastSector == 0)
+                        {
+                            throw new WPinternalsException("Unknown length for partition \"" + NewPartition.Name + "\". The last sector property is set to 0 and the partition doesn't exist on the device currently.");
+                        }
+                    }
+                    else
+                    {
+                        // The partition entry in the xml is also present in the current partition table.
+                        // But since the partition is not present in the archive, the partition cannot be relocated.
+                        // If the location of the new partition is specified, it must be the same as the current partition.
+
+                        if ((NewPartition.FirstSector != 0) && (NewPartition.FirstSector != OldPartition.FirstSector))
+                        {
+                            throw new WPinternalsException("Incorrect location for partition \"" + NewPartition.Name + "\". A partition defined in the xml file got its boundaries updated, but as the partition isn't provided in the archive, it is not possible to relocate it.");
+                        }
+
+                        if ((NewPartition.LastSector != 0) && (NewPartition.LastSector != OldPartition.LastSector))
+                        {
+                            throw new WPinternalsException("Incorrect length for partition \"" + NewPartition.Name + "\". A partition defined in the xml file got its boundaries updated, but as the partition isn't provided in the archive, it is not possible to relocate it.");
+                        }
+
+                        NewPartition.FirstSector = OldPartition.FirstSector;
+                        NewPartition.LastSector = OldPartition.LastSector;
+                    }
+                }
+            }
+
+            List<Partition> DynamicPartitions = [];
+            if (Archive != null)
+            {
+                // Partitions which are present in the archive, and which have no start-sector in the new GPT data (dynamic relocation),
+                // and which can be clustered to the end of emmc, are first removed from the existing GPT.
+                IEnumerable<Partition> SortedPartitions = Partitions.OrderBy(p => p.FirstSector);
+                for (int i = SortedPartitions.Count() - 1; i >= 0; i--)
+                {
+                    Partition OldPartition = SortedPartitions.ElementAt(i);
+
+                    // Present in archive?
+                    ZipArchiveEntry Entry = Archive.Entries.FirstOrDefault(e => string.Equals(e.Name, OldPartition.Name, StringComparison.CurrentCultureIgnoreCase) || e.Name.StartsWith(OldPartition.Name + ".", true, System.Globalization.CultureInfo.GetCultureInfo("en-US")));
+                    if (Entry != null)
+                    {
+                        // Not present in new GPT or present in GPT without FirstSector?
+                        Partition NewPartition = GptToMerge.GetPartition(OldPartition.Name);
+                        if ((NewPartition == null) || (NewPartition.FirstSector == 0))
+                        {
+                            DynamicPartitions.Insert(0, OldPartition);
+                            this.Partitions.Remove(OldPartition);
+                        }
+                        else
+                        {
+                            break;
+                        }
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+            }
+
+            // All partitions in the new GPT data should have a start-sector and end-sector by now.
+            // The partitions in the new GPT data will be applied to the current partition-table.
+            // Existing partitions, which are overwritten by the new partitions will be removed from the existing GPT.
+            // Existing partition with the same name in the existing GPT is reused (guids and attribs remain, if not specified).
+            UInt64 LowestSector = 0;
+            Partition DPP = this.GetPartition("DPP");
+            if (DPP != null)
+            {
+                LowestSector = DPP.LastSector + 1;
+            }
+
+            foreach (Partition NewPartition in GptToMerge.Partitions)
+            {
+                // If the new partition is a dynamic partition, then skip it here. It will be added later.
+                if (DynamicPartitions.Select(p => p.Name).Any(n => string.Equals(n, NewPartition.Name, StringComparison.CurrentCultureIgnoreCase)))
+                {
+                    continue;
+                }
+
+                // Sanity check
+                if (NewPartition.FirstSector < LowestSector)
+                {
+                    throw new WPinternalsException("Bad sector alignment for partition: " + NewPartition.Name + ". The partition is located before DPP.");
+                }
+
+                Partition CurrentPartition = this.GetPartition(NewPartition.Name);
+                if (CurrentPartition == null)
+                {
+                    CurrentPartition = new Partition
+                    {
+                        Name = NewPartition.Name
+                    };
+                    this.Partitions.Add(CurrentPartition);
+                    HasChanged = true;
+                }
+
+                if ((NewPartition.FirstSector != 0) && (NewPartition.FirstSector != CurrentPartition.FirstSector))
+                {
+                    CurrentPartition.FirstSector = NewPartition.FirstSector;
+                    HasChanged = true;
+                }
+                if ((NewPartition.LastSector != 0) && (NewPartition.LastSector != CurrentPartition.LastSector))
+                {
+                    CurrentPartition.LastSector = NewPartition.LastSector;
+                    HasChanged = true;
+                }
+                if ((NewPartition.Attributes != 0) && (CurrentPartition.Attributes != NewPartition.Attributes))
+                {
+                    CurrentPartition.Attributes = NewPartition.Attributes;
+                    HasChanged = true;
+                }
+
+                if ((NewPartition.PartitionGuid != Guid.Empty) || (NewPartition.PartitionGuid != CurrentPartition.PartitionGuid))
+                {
+                    HasChanged = true;
+                }
+
+                if (NewPartition.PartitionGuid != Guid.Empty)
+                {
+                    CurrentPartition.PartitionGuid = NewPartition.PartitionGuid;
+                }
+
+                if (CurrentPartition.PartitionGuid != Guid.Empty)
+                {
+                    CurrentPartition.PartitionGuid = Guid.NewGuid();
+                }
+
+                if ((NewPartition.PartitionTypeGuid != Guid.Empty) || (NewPartition.PartitionTypeGuid != CurrentPartition.PartitionTypeGuid))
+                {
+                    HasChanged = true;
+                }
+
+                if (NewPartition.PartitionTypeGuid != Guid.Empty)
+                {
+                    CurrentPartition.PartitionTypeGuid = NewPartition.PartitionTypeGuid;
+                }
+
+                if (CurrentPartition.PartitionTypeGuid != Guid.Empty)
+                {
+                    CurrentPartition.PartitionTypeGuid = Guid.NewGuid();
+                }
+
+                for (int i = this.Partitions.Count - 1; i >= 0; i--)
+                {
+                    if (this.Partitions[i] != CurrentPartition && (CurrentPartition.FirstSector <= this.Partitions[i].LastSector) && (CurrentPartition.LastSector >= this.Partitions[i].FirstSector))
+                    {
+                        this.Partitions.RemoveAt(i);
+                        HasChanged = true;
+                    }
+                }
+            }
+
+            if (Archive != null)
+            {
+                // All partitions listed in the archive, which are present in the existing GPT, should overwrite the existing partition.
+                // Check if the sizes of the partitions in the archive do not exceed the size of the partition, as listed in the GPT.
+                foreach (Partition OldPartition in this.Partitions)
+                {
+                    ZipArchiveEntry Entry = Archive.Entries.FirstOrDefault(e => string.Equals(e.Name, OldPartition.Name, StringComparison.CurrentCultureIgnoreCase) || e.Name.StartsWith(OldPartition.Name + ".", true, System.Globalization.CultureInfo.GetCultureInfo("en-US")));
+                    if (Entry != null)
+                    {
+                        DecompressedStream DecompressedStream = new(Entry.Open());
+                        ulong StreamLengthInSectors = (ulong)Entry.Length / 0x200;
+                        try
+                        {
+                            StreamLengthInSectors = (ulong)DecompressedStream.Length / 0x200;
+                        }
+                        catch (Exception ex)
+                        {
+                            LogFile.LogException(ex, LogType.FileOnly);
+                        }
+                        DecompressedStream.Close();
+
+                        UInt64 MaxPartitionSizeInSectors = OldPartition.SizeInSectors;
+                        Partition NextPartition = this.Partitions.Where(p => p.FirstSector > OldPartition.FirstSector).OrderBy(p => p.FirstSector).FirstOrDefault();
+                        if (NextPartition != null)
+                        {
+                            MaxPartitionSizeInSectors = NextPartition.FirstSector - OldPartition.FirstSector;
+                        }
+
+                        if (StreamLengthInSectors > MaxPartitionSizeInSectors)
+                        {
+                            throw new WPinternalsException("Incorrect length for partition \"" + OldPartition.Name + "\". The provided partition in the archive does not match the length specified in the xml file.");
+                        }
+
+                        if (OldPartition.SizeInSectors != StreamLengthInSectors)
+                        {
+                            OldPartition.SizeInSectors = StreamLengthInSectors;
+                            HasChanged = true;
+                        }
+                    }
+                }
+
+                // All remaining partitions in the archive, which were listed in the original GPT, 
+                // should be added at the end of the partition-table.
+                UInt64 FirstFreeSector = 0x5000;
+                if (this.Partitions.Count > 0)
+                {
+                    FirstFreeSector = this.Partitions.Max(p => p.LastSector) + 1;
+
+                    // Always start a new partition on a new chunk (0x100 sector boundary), to be more flexible during custom flash
+                    if (RoundToChunks && (((double)FirstFreeSector % 0x100) != 0))
+                    {
+                        FirstFreeSector = (UInt64)(Math.Ceiling((double)FirstFreeSector / 0x100) * 0x100);
+                    }
+                }
+                foreach (Partition NewPartition in DynamicPartitions)
+                {
+                    if (NewPartition.FirstSector != FirstFreeSector)
+                    {
+                        NewPartition.FirstSector = FirstFreeSector;
+                        HasChanged = true;
+                    }
+                    ZipArchiveEntry Entry = Archive.Entries.FirstOrDefault(e => string.Equals(e.Name, NewPartition.Name, StringComparison.CurrentCultureIgnoreCase) || e.Name.StartsWith(NewPartition.Name + ".", true, System.Globalization.CultureInfo.GetCultureInfo("en-US")));
+                    DecompressedStream DecompressedStream = new(Entry.Open());
+                    ulong StreamLengthInSectors = (ulong)Entry.Length / 0x200;
+                    try
+                    {
+                        StreamLengthInSectors = (ulong)DecompressedStream.Length / 0x200;
+                    }
+                    catch (Exception ex)
+                    {
+                        LogFile.LogException(ex, LogType.FileOnly);
+                    }
+                    DecompressedStream.Close();
+                    if (NewPartition.SizeInSectors != StreamLengthInSectors)
+                    {
+                        NewPartition.SizeInSectors = StreamLengthInSectors;
+                        HasChanged = true;
+                    }
+                    this.Partitions.Add(NewPartition);
+                    FirstFreeSector += StreamLengthInSectors;
+
+                    // Always start a new partition on a new chunk (0x100 sector boundary), to be more flexible during custom flash
+                    if (RoundToChunks && (((double)FirstFreeSector % 0x100) != 0))
+                    {
+                        FirstFreeSector = (UInt64)(Math.Ceiling((double)FirstFreeSector / 0x100) * 0x100);
+                    }
+                }
+            }
+
+            Rebuild();
+        }
+
+        internal void WritePartitions(string Path)
+        {
+            string DirPath = System.IO.Path.GetDirectoryName(Path);
+            if (!string.IsNullOrEmpty(DirPath) && !Directory.Exists(DirPath))
+            {
+                Directory.CreateDirectory(DirPath);
+            }
+
+            XmlSerializer x = new(typeof(GPT), "");
+
+            XmlSerializerNamespaces ns = new();
+            ns.Add("", "");
+            StreamWriter FileWriter = new(Path);
+            x.Serialize(FileWriter, this, ns);
+            FileWriter.Close();
+        }
+
+        internal void WritePartitions(Stream Stream)
+        {
+            XmlSerializer x = new(typeof(GPT), "");
+
+            XmlSerializerNamespaces ns = new();
+            ns.Add("", "");
+            x.Serialize(Stream, this, ns);
+        }
+
+        internal static GPT ReadPartitions(string Path)
+        {
+            XmlSerializer x = new(typeof(GPT), "");
+            using FileStream s = new(Path, FileMode.Open);
+            return (GPT)x.Deserialize(s);
+        }
+
+        internal void RestoreBackupPartitions()
+        {
+            // This is necessary, because the partitions and backup-partitions can exchange.
+            // This may cause the startsector to be higher than the maximum allowed sector for flashing with a Lumia V1 programmer (hardcoded in programmer)
+            foreach (string RevisePartitionName in (List<string>)(new(new string[] { "SBL1", "SBL2", "SBL3", "UEFI", "TZ", "RPM", "WINSECAPP" })))
+            {
+                Partition RevisePartition = GetPartition(RevisePartitionName);
+                Partition ReviseBackupPartition = GetPartition("BACKUP_" + RevisePartitionName);
+                if ((RevisePartition != null) && (ReviseBackupPartition != null) && (RevisePartition.FirstSector > ReviseBackupPartition.FirstSector))
+                {
+                    ulong OriginalFirstSector = RevisePartition.FirstSector;
+                    ulong OriginalLastSector = RevisePartition.LastSector;
+                    RevisePartition.FirstSector = ReviseBackupPartition.FirstSector;
+                    RevisePartition.LastSector = ReviseBackupPartition.LastSector;
+                    ReviseBackupPartition.FirstSector = OriginalFirstSector;
+                    ReviseBackupPartition.LastSector = OriginalLastSector;
+
+                    HasChanged = true;
+                }
+
+                if (RevisePartition.LastSector >= 0xF400)
+                {
+                    throw new WPinternalsException("Unsupported partition layout!", "The last sector of one of the BACKUP partitions defined in GPT exceeds the maximum threshold expected in order to restore BACKUP partitions to the device.");
+                }
+            }
+        }
+    }
+
+    public class Partition
+    {
+        private UInt64 _SizeInSectors;
+        private UInt64 _FirstSector;
+        private UInt64 _LastSector;
+
+        public string Name;            // 0x48
+        public Guid PartitionTypeGuid; // 0x10
+        public Guid PartitionGuid;     // 0x10
+        [XmlIgnore]
+        internal UInt64 Attributes;      // 0x08
+
+        [XmlIgnore]
+        internal UInt64 SizeInSectors
+        {
+            get
+            {
+                if (_SizeInSectors != 0)
+                {
+                    return _SizeInSectors;
+                }
+                else
+                {
+                    return LastSector - FirstSector + 1;
+                }
+            }
+            set
+            {
+                _SizeInSectors = value;
+                if (FirstSector != 0)
+                {
+                    LastSector = FirstSector + _SizeInSectors - 1;
+                }
+            }
+        }
+
+        [XmlIgnore]
+        internal UInt64 FirstSector // 0x08
+        {
+            get
+            {
+                return _FirstSector;
+            }
+            set
+            {
+                _FirstSector = value;
+                if (_SizeInSectors != 0)
+                {
+                    _LastSector = FirstSector + _SizeInSectors - 1;
+                }
+            }
+        }
+
+        [XmlIgnore]
+        internal UInt64 LastSector // 0x08
+        {
+            get
+            {
+                return _LastSector;
+            }
+            set
+            {
+                _LastSector = value;
+                _SizeInSectors = 0;
+            }
+        }
+
+        [XmlIgnore]
+        public string Volume
+        {
+            get
+            {
+                return @"\\?\Volume" + PartitionGuid.ToString("b") + @"\";
+            }
+        }
+
+        [XmlElement(ElementName = "FirstSector")]
+        public string FirstSectorAsString
+        {
+            get
+            {
+                return "0x" + FirstSector.ToString("X16");
+            }
+            set
+            {
+                FirstSector = Convert.ToUInt64(value, 16);
+            }
+        }
+
+        [XmlElement(ElementName = "LastSector")]
+        public string LastSectorAsString
+        {
+            get
+            {
+                return "0x" + LastSector.ToString("X16");
+            }
+            set
+            {
+                LastSector = Convert.ToUInt64(value, 16);
+            }
+        }
+
+        [XmlElement(ElementName = "Attributes")]
+        public string AttributesAsString
+        {
+            get
+            {
+                return "0x" + Attributes.ToString("X16");
+            }
+            set
+            {
+                Attributes = Convert.ToUInt64(value, 16);
+            }
+        }
+    }
+}
+
+
+=====[ FILE: QualcommDownload.cs ]=====
+﻿// Copyright (c) 2018, Rene Lergner - @Heathcliff74xda
+//
+// Permission is hereby granted, free of charge, to any person obtaining a
+// copy of this software and associated documentation files (the "Software"),
+// to deal in the Software without restriction, including without limitation
+// the rights to use, copy, modify, merge, publish, distribute, sublicense,
+// and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
+
+using System;
+using System.IO;
+using System.Linq;
+using WPinternals.HelperClasses;
+
+namespace WPinternals
+{
+    internal class QualcommDownload
+    {
+        private readonly QualcommSerial Serial;
+
+        public QualcommDownload(QualcommSerial Serial)
+        {
+            this.Serial = Serial;
+        }
+
+        public bool IsAlive()
+        {
+            try
+            {
+                Serial.SendCommand([0x06], [0x02]);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                LogFile.Log("An unexpected error happened", LogType.FileAndConsole);
+                LogFile.Log(ex.GetType().ToString(), LogType.FileAndConsole);
+                LogFile.Log(ex.Message, LogType.FileAndConsole);
+                LogFile.Log(ex.StackTrace, LogType.FileAndConsole);
+
+                return false;
+            }
+        }
+
+        public void SendToPhoneMemory(UInt32 Address, Stream Data, UInt32 Length = UInt32.MaxValue)
+        {
+            long Remaining = Length > (Data.Length - Data.Position) ? Data.Length - Data.Position : Length;
+            UInt32 CurrentLength;
+            byte[] Buffer = new byte[0x107];
+            Buffer[0] = 0x0F;
+            System.Buffer.BlockCopy(BitConverter.GetBytes((UInt16)0x100).Reverse().ToArray(), 0, Buffer, 5, 2); // Length is in Big Endian
+            UInt32 CurrentAddress = Address;
+            while (Remaining > 0)
+            {
+                System.Buffer.BlockCopy(BitConverter.GetBytes(CurrentAddress).Reverse().ToArray(), 0, Buffer, 1, 4); // Address is in Big Endian
+
+                CurrentLength = Remaining >= 0x100 ? 0x100 : (UInt32)Remaining;
+
+                CurrentLength = (UInt32)Data.Read(Buffer, 7, (int)CurrentLength);
+                Serial.SendCommand(Buffer, [0x02]);
+
+                CurrentAddress += CurrentLength;
+                Remaining -= CurrentLength;
+            }
+        }
+
+        public void SendToPhoneMemory(UInt32 Address, byte[] Data, UInt32 Offset = 0, UInt32 Length = UInt32.MaxValue)
+        {
+            long Remaining;
+            if (Offset > (Data.Length - 1))
+            {
+                throw new ArgumentException("Wrong offset");
+            }
+
+            Remaining = Length > (Data.Length - Offset) ? Data.Length - Offset : Length;
+
+            UInt32 CurrentLength;
+            UInt32 CurrentOffset = Offset;
+            byte[] Buffer = new byte[0x107];
+            UInt32 CurrentAddress = Address;
+            byte[] CurrentBytes;
+            while (Remaining > 0)
+            {
+                if (Remaining >= 0x100)
+                {
+                    CurrentLength = 0x100;
+                    CurrentBytes = Buffer;
+                }
+                else
+                {
+                    CurrentLength = (UInt32)Remaining;
+                    CurrentBytes = new byte[CurrentLength + 7];
+                }
+                CurrentBytes[0] = 0x0F;
+                System.Buffer.BlockCopy(BitConverter.GetBytes(CurrentAddress).Reverse().ToArray(), 0, CurrentBytes, 1, 4); // Address is in Big Endian
+                System.Buffer.BlockCopy(BitConverter.GetBytes((UInt16)CurrentLength).Reverse().ToArray(), 0, CurrentBytes, 5, 2); // Length is in Big Endian
+                System.Buffer.BlockCopy(Data, (int)CurrentOffset, CurrentBytes, 7, (int)CurrentLength);
+
+                Serial.SendCommand(CurrentBytes, [0x02]);
+
+                CurrentAddress += CurrentLength;
+                CurrentOffset += CurrentLength;
+                Remaining -= CurrentLength;
+            }
+        }
+
+        public void StartBootloader(UInt32 Address)
+        {
+            byte[] Buffer = new byte[5];
+            Buffer[0] = 0x05;
+            System.Buffer.BlockCopy(BitConverter.GetBytes(Address).Reverse().ToArray(), 0, Buffer, 1, 4); // Address is in Big Endian
+            Serial.SendCommand(Buffer, [0x02]);
+        }
+
+        // Reset interface. Interface becomes unresponsive.
+        public void Reset()
+        {
+            Serial.SendCommand([0x0A], [0x02]);
+        }
+
+        // This also resets interface. This does not actually reboot the phone. The interface becomes unresponsive.
+        public void Shutdown()
+        {
+            Serial.SendCommand([0x0E], [0x02]);
+        }
+
+        // This command only works on 9008 interface.
+        public byte[] GetRKH()
+        {
+            byte[] Response = Serial.SendCommand([0x18], [0x18, 0x01, 0x00]);
+            byte[] Result = new byte[0x20];
+            Buffer.BlockCopy(Response, 3, Result, 0, 0x20);
+            return Result;
+        }
+
+        public void CloseSerial()
+        {
+            Serial.Close();
+        }
+    }
+}
+
+
+=====[ FILE: QualcommFirehose.cs ]=====
+﻿// Copyright (c) 2018, Rene Lergner - @Heathcliff74xda
+//
+// Permission is hereby granted, free of charge, to any person obtaining a
+// copy of this software and associated documentation files (the "Software"),
+// to deal in the Software without restriction, including without limitation
+// the rights to use, copy, modify, merge, publish, distribute, sublicense,
+// and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
+
+using System;
+using System.Collections;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using WPinternals.HelperClasses;
+
+namespace WPinternals
+{
+    internal class QualcommFirehose
+    {
+        private readonly QualcommSerial Serial;
+
+        public QualcommFirehose(QualcommSerial Serial)
+        {
+            this.Serial = Serial;
+        }
+
+        public bool ConnectToProgrammer(byte[] PacketFromPcToProgrammer)
+        {
+            // Behaviour of old firehose:
+            // Takes about 20 ms to be started.
+            // Then PC has to start talking to the phone.
+            // Behaviour of new firehose:
+            // After 2000 ms the firehose starts talking to the PC
+            //
+            // For the duration of 2.5 seconds we will send Hello packages
+            // And also wait for incoming messages
+            // An incoming message can be a response to our outgoing Hello packet (read incoming until "response value")
+            // Or it can be an incoming Hello-packet from the programmer (always 2 packets, starting with "Chip serial num")
+            // Sending the hello-packet can succeed immediately, or it can timeout.
+            // When sending succeeds, an answer should be incoming immediately to complete the handshake.
+            // When an incoming Hello was received, the phone still expects to receive another Hello.
+
+            int HelloSendCount = 0;
+            bool HandshakeCompleted = false;
+            string Incoming;
+            do
+            {
+                Serial.SetTimeOut(200);
+                HelloSendCount++;
+                try
+                {
+                    LogFile.Log("Send Hello to programmer (" + HelloSendCount.ToString() + ")", LogType.FileOnly);
+                    Serial.SendData(PacketFromPcToProgrammer);
+                    LogFile.Log("Hello packet accepted", LogType.FileOnly);
+                }
+                catch (Exception ex)
+                {
+                    LogFile.Log("An unexpected error happened", LogType.FileAndConsole);
+                    LogFile.Log(ex.GetType().ToString(), LogType.FileAndConsole);
+                    LogFile.Log(ex.Message, LogType.FileAndConsole);
+                    LogFile.Log(ex.StackTrace, LogType.FileAndConsole);
+
+                    LogFile.Log("Hello packet not accepted", LogType.FileOnly);
+                }
+
+                try
+                {
+                    Serial.SetTimeOut(500);
+                    Incoming = Encoding.ASCII.GetString(Serial.GetResponse(null));
+                    LogFile.Log("In: " + Incoming, LogType.FileOnly);
+                    Serial.SetTimeOut(200);
+                    if (Incoming.Contains("Chip serial num"))
+                    {
+                        Incoming = Encoding.ASCII.GetString(Serial.GetResponse(null));
+                        LogFile.Log("In: " + Incoming, LogType.FileOnly);
+                        LogFile.Log("Incoming Hello-packets received", LogType.FileOnly);
+                    }
+
+                    while (Incoming.IndexOf("response value") < 0)
+                    {
+                        Incoming = Encoding.ASCII.GetString(Serial.GetResponse(null));
+                        LogFile.Log("In: " + Incoming, LogType.FileOnly);
+                    }
+
+                    LogFile.Log("Incoming Hello-response received", LogType.FileOnly);
+
+                    if (!Incoming.Contains("Failed to authenticate Digital Signature."))
+                    {
+                        HandshakeCompleted = true;
+                    }
+                    else
+                    {
+                        LogFile.Log("Programmer failed to authenticate Digital Signature", LogType.FileOnly);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    LogFile.LogException(ex, LogType.FileOnly);
+                }
+            }
+            while (!HandshakeCompleted && (HelloSendCount < 6));
+
+            return HandshakeCompleted;
+        }
+
+        public bool ConnectToProgrammerInTestMode()
+        {
+            byte[] HelloPacketFromPcToProgrammer = new byte[0x20C];
+            ByteOperations.WriteUInt32(HelloPacketFromPcToProgrammer, 0, 0x57503730);
+            ByteOperations.WriteUInt32(HelloPacketFromPcToProgrammer, 0x28, 0x57503730);
+            ByteOperations.WriteUInt32(HelloPacketFromPcToProgrammer, 0x208, 0x57503730);
+            ByteOperations.WriteUInt16(HelloPacketFromPcToProgrammer, 0x48, 0x4445);
+
+            bool HandshakeCompleted = ConnectToProgrammer(HelloPacketFromPcToProgrammer);
+
+            if (HandshakeCompleted)
+            {
+                LogFile.Log("Handshake completed with programmer in testmode", LogType.FileOnly);
+            }
+            else
+            {
+                LogFile.Log("Handshake with programmer failed", LogType.FileOnly);
+            }
+
+            return HandshakeCompleted;
+        }
+
+        public async Task<bool> Reset()
+        {
+            bool Connected = await Task.Run(() => ConnectToProgrammerInTestMode());
+            if (!Connected)
+            {
+                return false;
+            }
+
+            LogFile.Log("Rebooting phone", LogType.FileAndConsole);
+            const string Command03 = "<?xml version=\"1.0\" ?><data><power value=\"reset\"/></data>";
+            LogFile.Log("Out: " + Command03, LogType.FileOnly);
+            Serial.SendData(Encoding.ASCII.GetBytes(Command03));
+
+            string Incoming;
+            do
+            {
+                Incoming = Encoding.ASCII.GetString(Serial.GetResponse(null));
+                LogFile.Log("In: " + Incoming, LogType.FileOnly);
+            }
+            while (Incoming.IndexOf("response value") < 0);
+
+            // Workaround for problem
+            // SerialPort is sometimes not disposed correctly when the device is already removed.
+            // So explicitly dispose here
+            Serial.Close();
+
+            return true;
+        }
+
+        public bool SendEdPayload(string ProgrammerPath, string PayloadPath)
+        {
+            // First, let's read the Emergency Download payload header and verify its validity
+            FileStream PayloadStream = File.OpenRead(PayloadPath);
+
+            byte[] ValidReferencePayloadHeader = [0x45, 0x6D, 0x65, 0x72, 0x67, 0x65, 0x6E, 0x63, 0x79, 0x20, 0x50, 0x61, 0x79, 0x6C, 0x6F, 0x61, 0x64];
+
+            byte[] PayloadHeader = new byte[17];
+            PayloadStream.Read(PayloadHeader, 0, 17);
+
+            bool IsValidEdPayloadImage = StructuralComparisons.StructuralEqualityComparer.Equals(PayloadHeader, ValidReferencePayloadHeader);
+            if (!IsValidEdPayloadImage)
+            {
+                return false;
+            }
+
+            // Now let's read the information block
+            PayloadStream.Seek(0x64, SeekOrigin.Begin);
+            byte[] PayloadInformationBlock = new byte[0x64];
+
+            PayloadStream.Read(PayloadInformationBlock, 0, 0x64);
+            string buildtime = Encoding.ASCII.GetString(PayloadInformationBlock).Trim('\0');
+
+            PayloadStream.Read(PayloadInformationBlock, 0, 0x64);
+            string builddate = Encoding.ASCII.GetString(PayloadInformationBlock).Trim('\0');
+
+            PayloadStream.Read(PayloadInformationBlock, 0, 0x64);
+            string version = Encoding.ASCII.GetString(PayloadInformationBlock).Trim('\0');
+
+            PayloadInformationBlock = new byte[0x670];
+            PayloadStream.Read(PayloadInformationBlock, 0, 0x670);
+            string Info = Encoding.ASCII.GetString(PayloadInformationBlock).Trim('\0');
+
+            // Print some information about the payload
+            LogFile.Log("Emerency flasher version 0.1", LogType.FileAndConsole);
+            LogFile.Log("Programmer information:", LogType.FileAndConsole);
+            LogFile.Log("Build time: " + buildtime, LogType.FileAndConsole);
+            LogFile.Log("Build date: " + builddate, LogType.FileAndConsole);
+            LogFile.Log("Version: " + version, LogType.FileAndConsole);
+            LogFile.Log("Info: " + Info, LogType.FileAndConsole);
+
+            // Wait a few seconds before sending commands
+            LogFile.Log("Waiting...", LogType.FileAndConsole);
+            Thread.Sleep(2000);
+            LogFile.Log("Waiting...OK", LogType.FileAndConsole);
+
+            bool Terminated = false;
+            bool Connected = false;
+            bool ProgrammerRawMode = false;
+
+            string Incoming;
+
+            while (!Terminated)
+            {
+                PayloadInformationBlock = new byte[0x200];
+                PayloadStream.Read(PayloadInformationBlock, 0, 0x200);
+                string ProgrammerCommand = Encoding.ASCII.GetString(PayloadInformationBlock.Skip(0xC).ToArray()).Trim('\0');
+
+                LogFile.Log(ProgrammerCommand, LogType.FileAndConsole);
+
+                byte[] PacketFromPcToProgrammer = [];
+                byte[] temp = new byte[0x200];
+
+                while (true)
+                {
+                    if (PayloadStream.Position == PayloadStream.Length)
+                    {
+                        Terminated = true;
+                        break;
+                    }
+
+                    PayloadStream.Read(temp, 0, 0x200);
+
+                    if (temp[12] == 77 && temp[13] == 83 && temp[14] == 71 && temp[15] == 95)
+                    {
+                        PayloadStream.Seek(-0x200, SeekOrigin.Current);
+                        break;
+                    }
+
+                    PacketFromPcToProgrammer = [.. PacketFromPcToProgrammer, .. temp];
+                }
+
+                bool ExpectingReplyFromProgrammer = false;
+
+                if (ProgrammerCommand.Contains("XML"))
+                {
+                    string Outgoing = Encoding.ASCII.GetString(PacketFromPcToProgrammer).Trim('\0');
+                    PacketFromPcToProgrammer = Encoding.ASCII.GetBytes(Outgoing);
+                    LogFile.Log("Out: " + Outgoing, LogType.FileAndConsole);
+                }
+
+                if (!ProgrammerCommand.Contains("RAW_DATA") && !ProgrammerRawMode)
+                {
+                    ExpectingReplyFromProgrammer = true;
+                }
+
+                if (ProgrammerCommand.Contains("LAST") && ProgrammerRawMode)
+                {
+                    ExpectingReplyFromProgrammer = true;
+                }
+
+                if (ProgrammerCommand.Contains("DATA_ALL") && ProgrammerRawMode)
+                {
+                    ExpectingReplyFromProgrammer = true;
+                }
+
+                if (ProgrammerCommand.Contains("RAW_DATA") && !ProgrammerRawMode)
+                {
+                    LogFile.Log("Phone is not in raw mode ON, leaving...", LogType.FileAndConsole);
+
+                    // Workaround for problem
+                    // SerialPort is sometimes not disposed correctly when the device is already removed.
+                    // So explicitly dispose here
+                    Serial.Close();
+
+                    LogFile.Log("Phone has been emergency flashed unsuccessfully!", LogType.FileAndConsole);
+                    PayloadStream.Dispose();
+
+                    return false;
+                }
+
+                if (!ProgrammerCommand.Contains("RAW_DATA") && ProgrammerRawMode)
+                {
+                    LogFile.Log("Phone is not in raw mode ON, leaving...", LogType.FileAndConsole);
+
+                    // Workaround for problem
+                    // SerialPort is sometimes not disposed correctly when the device is already removed.
+                    // So explicitly dispose here
+                    Serial.Close();
+
+                    LogFile.Log("Phone has been emergency flashed unsuccessfully!", LogType.FileAndConsole);
+                    PayloadStream.Dispose();
+
+                    return false;
+                }
+
+                if (Connected)
+                {
+                    Serial.SendData(PacketFromPcToProgrammer);
+                }
+
+                if (ExpectingReplyFromProgrammer)
+                {
+                    if (!Connected)
+                    {
+                        Connected = ConnectToProgrammer(PacketFromPcToProgrammer);
+
+                        if (Connected)
+                        {
+                            LogFile.Log("Handshake completed with programmer in validated image programming (VIP) mode", LogType.FileAndConsole);
+                        }
+                        else
+                        {
+                            LogFile.Log("Handshake with programmer failed", LogType.FileAndConsole);
+                        }
+
+                        if (!Connected)
+                        {
+                            LogFile.Log("Phone programmer is now ignoring us, leaving...", LogType.FileAndConsole);
+
+                            // Workaround for problem
+                            // SerialPort is sometimes not disposed correctly when the device is already removed.
+                            // So explicitly dispose here
+                            Serial.Close();
+
+                            LogFile.Log("Phone has been emergency flashed unsuccessfully!", LogType.FileAndConsole);
+                            PayloadStream.Dispose();
+
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        do
+                        {
+                            Serial.SetTimeOut(500);
+                            Incoming = Encoding.ASCII.GetString(Serial.GetResponse(null));
+                            Serial.SetTimeOut(200);
+                            LogFile.Log("In: " + Incoming, LogType.FileAndConsole);
+                        }
+                        while (Incoming.IndexOf("response value") < 0);
+
+                        if (Incoming.Contains("rawmode=\"false\""))
+                        {
+                            ProgrammerRawMode = false;
+                            LogFile.Log("Raw mode: OFF", LogType.FileAndConsole);
+                        }
+
+                        if (Incoming.Contains("rawmode=\"true\""))
+                        {
+                            ProgrammerRawMode = true;
+                            LogFile.Log("Raw mode: ON", LogType.FileAndConsole);
+                        }
+
+                        if (!Incoming.Contains("ACK"))
+                        {
+                            LogFile.Log("Phone programmer is now ignoring us, leaving...", LogType.FileAndConsole);
+
+                            // Workaround for problem
+                            // SerialPort is sometimes not disposed correctly when the device is already removed.
+                            // So explicitly dispose here
+                            Serial.Close();
+
+                            LogFile.Log("Phone has been emergency flashed unsuccessfully!", LogType.FileAndConsole);
+                            PayloadStream.Dispose();
+
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            // Workaround for problem
+            // SerialPort is sometimes not disposed correctly when the device is already removed.
+            // So explicitly dispose here
+            Serial.Close();
+
+            LogFile.Log("Phone has been emergency flashed successfully!", LogType.FileAndConsole);
+            PayloadStream.Dispose();
+
+            return true;
+        }
+    }
+}
+
+=====[ FILE: QualcommFlasher.cs ]=====
+﻿// Copyright (c) 2018, Rene Lergner - @Heathcliff74xda
+//
+// Permission is hereby granted, free of charge, to any person obtaining a
+// copy of this software and associated documentation files (the "Software"),
+// to deal in the Software without restriction, including without limitation
+// the rights to use, copy, modify, merge, publish, distribute, sublicense,
+// and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
+
+using System;
+using System.IO;
+using WPinternals.HelperClasses;
+
+namespace WPinternals
+{
+    internal enum FlashUnit
+    {
+        Bytes,
+        Sectors
+    }
+
+    internal class QualcommFlasher
+    {
+        private readonly QualcommSerial Serial;
+
+        public QualcommFlasher(QualcommSerial Serial)
+        {
+            this.Serial = Serial;
+        }
+
+        public void CloseSerial()
+        {
+            Serial.Close();
+        }
+
+        public void Hello()
+        {
+            byte[] Command =
+            [
+                0x01, // Hello command
+                0x51, 0x43, 0x4F, 0x4D, 0x20, 0x66, 0x61, 0x73, 0x74, 0x20, 0x64, 0x6F, 0x77, 0x6E, 0x6C, 0x6F, // "QCOM fast download protocol host"
+                0x61, 0x64, 0x20, 0x70, 0x72, 0x6F, 0x74, 0x6F, 0x63, 0x6F, 0x6C, 0x20, 0x68, 0x6F, 0x73, 0x74,
+                0x02,
+                0x02, // Protocol version - Must be at least 0x02
+                0x01
+            ];
+
+            Serial.SendCommand(Command, [0x02]);
+        }
+
+        public void SetSecurityMode(byte Mode)
+        {
+            byte[] Command = [0x17, Mode];
+
+            Serial.SendCommand(Command, [0x18]);
+        }
+
+        // Use PartitionID 0x21
+        public void OpenPartition(byte PartitionID)
+        {
+            byte[] Command = [0x1B, PartitionID];
+
+            Serial.SendCommand(Command, [0x1C]);
+        }
+
+        public void ClosePartition()
+        {
+            Serial.SendCommand([0x15], [0x16]);
+        }
+
+        public void Flash(UInt32 StartInBytes, Stream Data, UInt32 LengthInBytes = UInt32.MaxValue)
+        {
+            Flash(StartInBytes, Data, null, null, LengthInBytes);
+        }
+
+        public void Flash(UInt32 StartInBytes, Stream Data, Action<int, TimeSpan?> ProgressUpdateCallback, UInt32 LengthInBytes = UInt32.MaxValue)
+        {
+            Flash(StartInBytes, Data, ProgressUpdateCallback, null, LengthInBytes);
+        }
+
+        public void Flash(UInt32 StartInBytes, Stream Data, ProgressUpdater UpdaterPerSector, UInt32 LengthInBytes = UInt32.MaxValue)
+        {
+            Flash(StartInBytes, Data, null, UpdaterPerSector, LengthInBytes);
+        }
+
+        public void Flash(UInt32 StartInBytes, Stream Data, Action<int, TimeSpan?> ProgressUpdateCallback, ProgressUpdater UpdaterPerSector, UInt32 LengthInBytes = UInt32.MaxValue)
+        {
+            long Remaining = (LengthInBytes == UInt32.MaxValue) || (LengthInBytes > (Data.Length - Data.Position))
+                ? Data.Length - Data.Position
+                : LengthInBytes;
+            UInt32 CurrentLength;
+            byte[] Buffer = new byte[0x405];
+            byte[] ResponsePattern = new byte[5];
+            byte[] FinalCommand;
+            Buffer[0] = 0x07;
+            ResponsePattern[0] = 0x08;
+            UInt32 CurrentPosition = StartInBytes;
+
+            ProgressUpdater Progress = UpdaterPerSector;
+            if ((Progress == null) && (ProgressUpdateCallback != null))
+            {
+                Progress = new ProgressUpdater(GetSectorCount((UInt64)Remaining), ProgressUpdateCallback);
+            }
+
+            while (Remaining > 0)
+            {
+                System.Buffer.BlockCopy(BitConverter.GetBytes(CurrentPosition), 0, Buffer, 1, 4); // Start is in bytes and in Little Endian (on Samsung devices start is in sectors!)
+                System.Buffer.BlockCopy(BitConverter.GetBytes(CurrentPosition), 0, ResponsePattern, 1, 4); // Start is in bytes and in Little Endian (on Samsung devices start is in sectors!)
+
+                CurrentLength = Remaining >= 0x400 ? 0x400 : (UInt32)Remaining;
+
+                CurrentLength = (uint)Data.Read(Buffer, 5, (int)CurrentLength);
+
+                if (CurrentLength < 0x400)
+                {
+                    FinalCommand = new byte[CurrentLength + 5];
+                    System.Buffer.BlockCopy(Buffer, 0, FinalCommand, 0, (int)CurrentLength + 5);
+                }
+                else
+                {
+                    FinalCommand = Buffer;
+                }
+
+                Serial.SendCommand(FinalCommand, ResponsePattern);
+
+                CurrentPosition += CurrentLength;
+                Remaining -= CurrentLength;
+
+                Progress?.IncreaseProgress(GetSectorCount(CurrentLength));
+            }
+        }
+
+        public void Flash(UInt32 StartInBytes, byte[] Data, UInt32 OffsetInBytes = 0, UInt32 LengthInBytes = UInt32.MaxValue)
+        {
+            Flash(StartInBytes, Data, null, null, OffsetInBytes, LengthInBytes);
+        }
+
+        public void Flash(UInt32 StartInBytes, byte[] Data, Action<int, TimeSpan?> ProgressUpdateCallback, UInt32 OffsetInBytes = 0, UInt32 LengthInBytes = UInt32.MaxValue)
+        {
+            Flash(StartInBytes, Data, ProgressUpdateCallback, null, OffsetInBytes, LengthInBytes);
+        }
+
+        public void Flash(UInt32 StartInBytes, byte[] Data, ProgressUpdater UpdaterPerSector, UInt32 OffsetInBytes = 0, UInt32 LengthInBytes = UInt32.MaxValue)
+        {
+            Flash(StartInBytes, Data, null, UpdaterPerSector, OffsetInBytes, LengthInBytes);
+        }
+
+        public void Flash(UInt32 StartInBytes, byte[] Data, Action<int, TimeSpan?> ProgressUpdateCallback, ProgressUpdater UpdaterPerSector, UInt32 OffsetInBytes = 0, UInt32 LengthInBytes = UInt32.MaxValue)
+        {
+            long RemainingBytes;
+            if (OffsetInBytes > (Data.Length - 1))
+            {
+                throw new ArgumentException("Wrong offset");
+            }
+
+            RemainingBytes = (LengthInBytes == UInt32.MaxValue) || (LengthInBytes > (Data.Length - OffsetInBytes))
+                ? Data.Length - OffsetInBytes
+                : LengthInBytes;
+
+            UInt32 CurrentLength;
+            UInt32 CurrentOffset = OffsetInBytes;
+            byte[] Buffer = new byte[0x405];
+            byte[] ResponsePattern = new byte[5];
+            byte[] FinalCommand;
+            Buffer[0] = 0x07;
+            ResponsePattern[0] = 0x08;
+            UInt32 CurrentPosition = StartInBytes;
+
+            ProgressUpdater Progress = UpdaterPerSector;
+            if ((Progress == null) && (ProgressUpdateCallback != null))
+            {
+                Progress = new ProgressUpdater(GetSectorCount((UInt64)RemainingBytes), ProgressUpdateCallback);
+            }
+
+            while (RemainingBytes > 0)
+            {
+                System.Buffer.BlockCopy(BitConverter.GetBytes(CurrentPosition), 0, Buffer, 1, 4); // Start position is in bytes and in Little Endian (on Samsung phones the start position is in Sectors!!)
+                System.Buffer.BlockCopy(BitConverter.GetBytes(CurrentPosition), 0, ResponsePattern, 1, 4); // Start position is in bytes and in Little Endian (on Samsung phones the start position is in Sectors!!)
+
+                CurrentLength = RemainingBytes >= 0x400 ? 0x400 : (UInt32)RemainingBytes;
+
+                System.Buffer.BlockCopy(Data, (int)CurrentOffset, Buffer, 5, (int)CurrentLength);
+
+                if (CurrentLength < 0x400)
+                {
+                    FinalCommand = new byte[CurrentLength + 5];
+                    System.Buffer.BlockCopy(Buffer, 0, FinalCommand, 0, (int)CurrentLength + 5);
+                }
+                else
+                {
+                    FinalCommand = Buffer;
+                }
+
+                Serial.SendCommand(FinalCommand, ResponsePattern);
+
+                CurrentPosition += CurrentLength;
+                CurrentOffset += CurrentLength;
+                RemainingBytes -= CurrentLength;
+
+                Progress?.IncreaseProgress(GetSectorCount(CurrentLength));
+            }
+        }
+
+        public UInt64 GetSectorCount(UInt64 ByteCount)
+        {
+            return (ByteCount / 0x200) + ((ByteCount % 0x200) > 0 ? 1 : (UInt64)0);
+        }
+
+        public void Reboot()
+        {
+            Serial.SendCommand([0x0B], [0x0C]);
+        }
+    }
+}
+
+
+=====[ FILE: QualcommLoader.cs ]=====
+﻿// Copyright (c) 2018, Rene Lergner - @Heathcliff74xda
+//
+// Permission is hereby granted, free of charge, to any person obtaining a
+// copy of this software and associated documentation files (the "Software"),
+// to deal in the Software without restriction, including without limitation
+// the rights to use, copy, modify, merge, publish, distribute, sublicense,
+// and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
+
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using WPinternals.HelperClasses;
+
+namespace WPinternals
+{
+    internal static class QualcommLoaders
+    {
+        internal static List<QualcommPartition> GetPossibleLoadersForRootKeyHash(string Path, byte[] RootKeyHash)
+        {
+            List<QualcommPartition> Result = [];
+
+            try
+            {
+                foreach (string FilePath in Directory.EnumerateFiles(Path))
+                {
+                    try
+                    {
+                        FileInfo Info = new(FilePath);
+                        if (Info.Length <= 0x80000)
+                        {
+                            QualcommPartition Loader;
+
+#if DEBUG
+                            System.Diagnostics.Debug.Print("Evaluating loader: " + FilePath);
+#endif
+
+                            byte[] Binary = ParseAsHexFile(FilePath);
+                            Loader = Binary == null ? new QualcommPartition(FilePath) : new QualcommPartition(Binary);
+
+                            // Make sure the RootKeyHash is not blank
+                            // If the RootKeyHash is blank, this is an engineering device, and it will accept any RKH
+                            // We expect the user to know what he is doing in such case and we will ignore checks
+                            if (RootKeyHash != null && !StructuralComparisons.StructuralEqualityComparer.Equals(RootKeyHash, new byte[RootKeyHash.Length]))
+                            {
+                                if (StructuralComparisons.StructuralEqualityComparer.Equals(Loader.RootKeyHash, RootKeyHash)
+                                    && (ByteOperations.FindUnicode(Loader.Binary, "QHSUSB_ARMPRG") != null)) // To detect that this is a loader, and not SBL1 or something. V1 loaders are QHSUSB_ARMPRG. V2 loaders are QHSUSB__BULK. Only V1 supported for now, because V2 only accepts signed payload.
+                                {
+                                    Result.Add(Loader);
+                                }
+                            }
+                            else
+                            {
+                                if (ByteOperations.FindUnicode(Loader.Binary, "QHSUSB_ARMPRG") != null) // To detect that this is a loader, and not SBL1 or something. V1 loaders are QHSUSB_ARMPRG. V2 loaders are QHSUSB__BULK. Only V1 supported for now, because V2 only accepts signed payload.
+                                {
+                                    Result.Add(Loader);
+                                }
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        LogFile.LogException(ex, LogType.FileOnly);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                LogFile.LogException(ex, LogType.FileOnly);
+            }
+
+            return Result;
+        }
+
+        internal static byte[] ParseAsHexFile(string FilePath)
+        {
+            byte[] Result = null;
+
+            try
+            {
+                string[] Lines = File.ReadAllLines(FilePath);
+                byte[] Buffer = null;
+                int BufferSize = 0;
+
+                foreach (string Line in Lines)
+                {
+                    if (string.IsNullOrEmpty(Line))
+                    {
+                        continue;
+                    }
+
+                    if (Line[0] != ':')
+                    {
+                        throw new BadImageFormatException();
+                    }
+
+                    byte[] LineBytes = Converter.ConvertStringToHex(Line[1..]);
+
+                    if ((LineBytes[0] + 5) != LineBytes.Length)
+                    {
+                        throw new BadImageFormatException();
+                    }
+
+                    if (Buffer == null)
+                    {
+                        Buffer = new byte[0x40000];
+                    }
+
+                    if (LineBytes[3] == 0) // This is mem data
+                    {
+                        System.Buffer.BlockCopy(LineBytes, 4, Buffer, BufferSize, LineBytes[0]);
+                        BufferSize += LineBytes[0];
+                    }
+                }
+
+                Result = new byte[BufferSize];
+                System.Buffer.BlockCopy(Buffer, 0, Result, 0, BufferSize);
+            }
+            catch (Exception ex)
+            {
+                LogFile.LogException(ex, LogType.FileOnly);
+            }
+
+            return Result;
+        }
+    }
+}
+
+
+=====[ FILE: QualcommPartition.cs ]=====
+﻿// Copyright (c) 2018, Rene Lergner - @Heathcliff74xda
+//
+// Permission is hereby granted, free of charge, to any person obtaining a
+// copy of this software and associated documentation files (the "Software"),
+// to deal in the Software without restriction, including without limitation
+// the rights to use, copy, modify, merge, publish, distribute, sublicense,
+// and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Security.Cryptography;
+using WPinternals.HelperClasses;
+
+namespace WPinternals
+{
+    internal enum QualcommPartitionHeaderType
+    {
+        Long,
+        Short
+    };
+
+    internal class QualcommPartition
+    {
+        internal byte[] Binary;
+        internal uint HeaderOffset;
+        internal QualcommPartitionHeaderType HeaderType;
+        internal uint ImageOffset;
+        internal uint ImageAddress;
+        internal uint ImageSize;
+        internal uint CodeSize;
+        internal uint SignatureAddress;
+        internal uint SignatureSize;
+        internal uint SignatureOffset;
+        internal uint CertificatesAddress;
+        internal uint CertificatesSize;
+        internal uint CertificatesOffset;
+        internal byte[] RootKeyHash = null;
+
+        internal QualcommPartition(string Path) : this(File.ReadAllBytes(Path)) { }
+
+        internal QualcommPartition(byte[] Binary, uint Offset = 0)
+        {
+#if DEBUG
+            System.Diagnostics.Debug.Print("Loader: " + Converter.ConvertHexToString(SHA256.HashData(Binary.AsSpan(0, Binary.Length)), ""));
+#endif
+
+            this.Binary = Binary;
+
+            byte[] LongHeaderPattern = [0xD1, 0xDC, 0x4B, 0x84, 0x34, 0x10, 0xD7, 0x73, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+            byte[] LongHeaderMask = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+
+            if (ByteOperations.FindPattern(Binary, Offset, 4, [0x7F, 0x45, 0x4C, 0x46], [0x00, 0x00, 0x00, 0x00], null) == 0)
+            {
+                // This is an ELF image
+                // First program header is a reference to the elf-header
+                // Second program header is a reference to the signed hash-table
+                HeaderType = QualcommPartitionHeaderType.Short;
+                UInt32 ProgramHeaderOffset;
+                UInt16 ProgramHeaderEntrySize;
+                UInt32 HashTableProgramHeaderOffset;
+                if (Binary[Offset + 0x04] == 1)
+                {
+                    // 32-bit elf image
+                    ProgramHeaderOffset = Offset + ByteOperations.ReadUInt32(Binary, Offset + 0x1c);
+                    ProgramHeaderEntrySize = ByteOperations.ReadUInt16(Binary, Offset + 0x2a);
+                    HashTableProgramHeaderOffset = ProgramHeaderOffset + ProgramHeaderEntrySize;
+                    ImageOffset = Offset + ByteOperations.ReadUInt32(Binary, HashTableProgramHeaderOffset + 0x04);
+                    HeaderOffset = ImageOffset + 8;
+                }
+                else if (Binary[Offset + 0x04] == 2)
+                {
+                    // 64-bit elf image
+                    ProgramHeaderOffset = Offset + ByteOperations.ReadUInt32(Binary, Offset + 0x20);
+                    ProgramHeaderEntrySize = ByteOperations.ReadUInt16(Binary, Offset + 0x36);
+                    HashTableProgramHeaderOffset = ProgramHeaderOffset + ProgramHeaderEntrySize;
+                    ImageOffset = Offset + (UInt32)ByteOperations.ReadUInt64(Binary, HashTableProgramHeaderOffset + 0x08);
+                    HeaderOffset = ImageOffset + 8;
+                }
+                else
+                {
+                    throw new WPinternalsException("Invalid programmer", "The type of elf image could not be determined from the provided programmer.");
+                }
+            }
+            else if (ByteOperations.FindPattern(Binary, Offset, (uint)LongHeaderPattern.Length, LongHeaderPattern, LongHeaderMask, null) == null)
+            {
+                HeaderType = QualcommPartitionHeaderType.Short;
+                ImageOffset = Offset;
+                HeaderOffset = ImageOffset + 8;
+            }
+            else
+            {
+                HeaderType = QualcommPartitionHeaderType.Long;
+                ImageOffset = Offset;
+                HeaderOffset = ImageOffset + (uint)LongHeaderPattern.Length;
+            }
+
+            if (ByteOperations.ReadUInt32(Binary, HeaderOffset + 0X00) != 0)
+            {
+                ImageOffset = ByteOperations.ReadUInt32(Binary, HeaderOffset + 0X00);
+            }
+            else if (HeaderType == QualcommPartitionHeaderType.Short)
+            {
+                ImageOffset += 0x28;
+            }
+            else
+            {
+                ImageOffset += 0x50;
+            }
+
+            ImageAddress = ByteOperations.ReadUInt32(Binary, HeaderOffset + 0X04);
+            ImageSize = ByteOperations.ReadUInt32(Binary, HeaderOffset + 0X08);
+            CodeSize = ByteOperations.ReadUInt32(Binary, HeaderOffset + 0X0C);
+            SignatureAddress = ByteOperations.ReadUInt32(Binary, HeaderOffset + 0X10);
+            SignatureSize = ByteOperations.ReadUInt32(Binary, HeaderOffset + 0X14);
+            SignatureOffset = SignatureAddress - ImageAddress + ImageOffset;
+            CertificatesAddress = ByteOperations.ReadUInt32(Binary, HeaderOffset + 0X18);
+            CertificatesSize = ByteOperations.ReadUInt32(Binary, HeaderOffset + 0X1C);
+            CertificatesOffset = CertificatesAddress - ImageAddress + ImageOffset;
+
+            using MemoryStream fileStream = new(Binary);
+            using BinaryReader reader = new(fileStream);
+
+            List<byte[]> Signatures = [];
+            uint LastOffset = 0;
+
+            for (uint i = 0; i < fileStream.Length - 6; i++)
+            {
+                fileStream.Seek(i, SeekOrigin.Begin);
+
+                ushort offset0 = reader.ReadUInt16();
+                short offset1 = (short)((reader.ReadByte() << 8) | reader.ReadByte());
+                ushort offset2 = reader.ReadUInt16();
+
+                if (offset0 == 0x8230 && offset1 >= 0 && offset2 == 0x8230)
+                {
+                    uint CertificateSize = (uint)offset1 + 4; // Header Size is 4
+
+                    bool IsCertificatePartOfExistingChain = LastOffset == 0 || LastOffset == i;
+                    if (!IsCertificatePartOfExistingChain)
+                    {
+                        break;
+                    }
+
+                    LastOffset = i + CertificateSize;
+
+                    fileStream.Seek(i, SeekOrigin.Begin);
+                    Signatures.Add(reader.ReadBytes((int)CertificateSize));
+                }
+            }
+
+            if (Signatures.Count > 0)
+            {
+                byte[] RootCertificate = Signatures[^1];
+
+                for (int i = 0; i < Signatures.Count; i++)
+                {
+                    if (i + 1 != Signatures.Count)
+                    {
+#if DEBUG
+                        System.Diagnostics.Debug.Print("Cert: " + Converter.ConvertHexToString(SHA256.HashData(Signatures[i]), ""));
+#endif
+                    }
+                    else
+                    {
+                        // This is the last certificate. So this is the root key.
+                        RootKeyHash = SHA256.HashData(Signatures[i]);
+
+#if DEBUG
+                        System.Diagnostics.Debug.Print("RKH: " + Converter.ConvertHexToString(RootKeyHash, ""));
+#endif
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+=====[ FILE: QualcommSahara.cs ]=====
+﻿// Copyright (c) 2018, Rene Lergner - @Heathcliff74xda
+//
+// Permission is hereby granted, free of charge, to any person obtaining a
+// copy of this software and associated documentation files (the "Software"),
+// to deal in the Software without restriction, including without limitation
+// the rights to use, copy, modify, merge, publish, distribute, sublicense,
+// and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Threading.Tasks;
+using WPinternals.HelperClasses;
+
+namespace WPinternals
+{
+    internal delegate void ReadyHandler();
+
+    internal class QualcommSahara
+    {
+        private readonly QualcommSerial Serial;
+
+        public QualcommSahara(QualcommSerial Serial)
+        {
+            Serial.EncodeCommands = false;
+            Serial.DecodeResponses = false;
+            this.Serial = Serial;
+        }
+
+        private static byte[] BuildCommandPacket(QualcommSaharaCommand SaharaCommand, byte[] CommandBuffer = null)
+        {
+            UInt32 CommandID = (uint)SaharaCommand;
+            UInt32 CommandBufferLength = 0;
+            if (CommandBuffer != null)
+            {
+                CommandBufferLength = (UInt32)CommandBuffer.Length;
+            }
+            UInt32 Length = 0x8u + CommandBufferLength;
+
+            byte[] Packet = new byte[Length];
+            ByteOperations.WriteUInt32(Packet, 0x00, CommandID);
+            ByteOperations.WriteUInt32(Packet, 0x04, Length);
+
+            if (CommandBuffer != null && CommandBufferLength != 0)
+            {
+                Buffer.BlockCopy(CommandBuffer, 0, Packet, 0x08, CommandBuffer.Length);
+            }
+
+            return Packet;
+        }
+
+        private static byte[] BuildHelloResponsePacket(QualcommSaharaMode SaharaMode, UInt32 ProtocolVersion = 2, UInt32 SupportedVersion = 1, UInt32 MaxPacketLength = 0 /* 0: Status OK */)
+        {
+            UInt32 Mode = (uint)SaharaMode;
+
+            // Hello packet:
+            // xxxxxxxx = Protocol version
+            // xxxxxxxx = Supported version
+            // xxxxxxxx = Max packet length
+            // xxxxxxxx = Expected mode
+            // 6 dwords reserved space
+            byte[] Hello = new byte[0x28];
+            ByteOperations.WriteUInt32(Hello, 0x00, ProtocolVersion);
+            ByteOperations.WriteUInt32(Hello, 0x04, SupportedVersion);
+            ByteOperations.WriteUInt32(Hello, 0x08, MaxPacketLength);
+            ByteOperations.WriteUInt32(Hello, 0x0C, Mode);
+            ByteOperations.WriteUInt32(Hello, 0x10, 0);
+            ByteOperations.WriteUInt32(Hello, 0x14, 0);
+            ByteOperations.WriteUInt32(Hello, 0x18, 0);
+            ByteOperations.WriteUInt32(Hello, 0x1C, 0);
+            ByteOperations.WriteUInt32(Hello, 0x20, 0);
+            ByteOperations.WriteUInt32(Hello, 0x24, 0);
+
+            return BuildCommandPacket(QualcommSaharaCommand.HelloResponse, Hello);
+        }
+
+        private static byte[] BuildExecuteRequestPacket(UInt32 RequestID)
+        {
+            byte[] Execute = new byte[0x04];
+            ByteOperations.WriteUInt32(Execute, 0x00, RequestID);
+            return BuildCommandPacket(QualcommSaharaCommand.ExecuteRequest, Execute);
+        }
+
+        private static byte[] BuildExecuteDataPacket(UInt32 RequestID)
+        {
+            byte[] Execute = new byte[0x04];
+            ByteOperations.WriteUInt32(Execute, 0x00, RequestID);
+            return BuildCommandPacket(QualcommSaharaCommand.ExecuteData, Execute);
+        }
+
+        public byte[][] GetRKHs()
+        {
+            Serial.SendData(BuildExecuteRequestPacket(0x3));
+
+            byte[] ReadDataRequest = Serial.GetResponse(null);
+            UInt32 ResponseID = ByteOperations.ReadUInt32(ReadDataRequest, 0);
+
+            if (ResponseID != 0xE)
+            {
+                throw new BadConnectionException();
+            }
+
+            uint RKHLength = ByteOperations.ReadUInt32(ReadDataRequest, 0x0C);
+
+            Serial.SendData(BuildExecuteDataPacket(0x3));
+
+            byte[] Response = Serial.GetResponse(null, Length: (int)RKHLength);
+            
+            List<byte[]> RootKeyHashes = [];
+            for (int i = 0; i < RKHLength / 0x20; i++)
+            {
+                RootKeyHashes.Add(Response[(i * 0x20)..((i + 1) * 0x20)]);
+            }
+
+            return [.. RootKeyHashes];
+        }
+
+        public byte[] GetRKH()
+        {
+            int Step = 0;
+            UInt32 Offset = 0;
+            UInt32 Length = 0;
+
+            try
+            {
+                Step = 1;
+                byte[] Hello = Serial.GetResponse([0x01, 0x00, 0x00, 0x00]);
+
+                // Incoming Hello packet:
+                // 00000001 = Hello command id
+                // xxxxxxxx = Length
+                // xxxxxxxx = Protocol version
+                // xxxxxxxx = Supported version
+                // xxxxxxxx = Max packet length
+                // xxxxxxxx = Expected mode
+                // 6 dwords reserved space
+                LogFile.Log("Protocol: 0x" + ByteOperations.ReadUInt32(Hello, 0x08).ToString("X8"), LogType.FileOnly);
+                LogFile.Log("Supported: 0x" + ByteOperations.ReadUInt32(Hello, 0x0C).ToString("X8"), LogType.FileOnly);
+                LogFile.Log("MaxLength: 0x" + ByteOperations.ReadUInt32(Hello, 0x10).ToString("X8"), LogType.FileOnly);
+                LogFile.Log("Mode: 0x" + ByteOperations.ReadUInt32(Hello, 0x14).ToString("X8"), LogType.FileOnly);
+
+                Step = 2;
+                byte[] HelloResponse = BuildHelloResponsePacket(QualcommSaharaMode.Command);
+                Serial.SendData(HelloResponse);
+
+                Step = 3;
+                byte[] ReadDataRequest = Serial.GetResponse(null);
+                UInt32 ResponseID = ByteOperations.ReadUInt32(ReadDataRequest, 0);
+
+                if (ResponseID != 0xB)
+                {
+                    throw new BadConnectionException();
+                }
+
+                Step = 4;
+                byte[][] RKHs = GetRKHs();
+                return RKHs[0];
+            }
+            catch (Exception Ex)
+            {
+                LogFile.LogException(Ex, LogType.FileAndConsole, Step.ToString() + " 0x" + Offset.ToString("X8") + " 0x" + Length.ToString("X8"));
+            }
+
+            return null;
+        }
+
+        public bool SendImage(string Path)
+        {
+            bool Result = true;
+
+            LogFile.Log("Sending programmer: " + Path, LogType.FileOnly);
+
+            int Step = 0;
+            UInt32 Offset = 0;
+            UInt32 Length = 0;
+
+            byte[] ImageBuffer = null;
+            try
+            {
+                Step = 1;
+                byte[] Hello = Serial.GetResponse([0x01, 0x00, 0x00, 0x00]);
+
+                // Incoming Hello packet:
+                // 00000001 = Hello command id
+                // xxxxxxxx = Length
+                // xxxxxxxx = Protocol version
+                // xxxxxxxx = Supported version
+                // xxxxxxxx = Max packet length
+                // xxxxxxxx = Expected mode
+                // 6 dwords reserved space
+                LogFile.Log("Protocol: 0x" + ByteOperations.ReadUInt32(Hello, 0x08).ToString("X8"), LogType.FileOnly);
+                LogFile.Log("Supported: 0x" + ByteOperations.ReadUInt32(Hello, 0x0C).ToString("X8"), LogType.FileOnly);
+                LogFile.Log("MaxLength: 0x" + ByteOperations.ReadUInt32(Hello, 0x10).ToString("X8"), LogType.FileOnly);
+                LogFile.Log("Mode: 0x" + ByteOperations.ReadUInt32(Hello, 0x14).ToString("X8"), LogType.FileOnly);
+
+                Step = 2;
+                byte[] HelloResponse = BuildHelloResponsePacket(QualcommSaharaMode.ImageTransferPending);
+                Serial.SendData(HelloResponse);
+
+                Step = 3;
+                using FileStream FileStream = new(Path, FileMode.Open, FileAccess.Read);
+                while (true)
+                {
+                    Step = 4;
+                    byte[] ReadDataRequest = Serial.GetResponse(null);
+                    UInt32 ResponseID = ByteOperations.ReadUInt32(ReadDataRequest, 0);
+                    if (ResponseID == 4)
+                    {
+                        break;
+                    }
+
+                    if (ResponseID != 3)
+                    {
+                        Step = 5;
+                        throw new BadConnectionException();
+                    }
+
+                    Offset = ByteOperations.ReadUInt32(ReadDataRequest, 0x0C);
+                    Length = ByteOperations.ReadUInt32(ReadDataRequest, 0x10);
+                    if ((ImageBuffer == null) || (ImageBuffer.Length != Length))
+                    {
+                        ImageBuffer = new byte[Length];
+                    }
+
+                    if (FileStream.Position != Offset)
+                    {
+                        FileStream.Seek(Offset, SeekOrigin.Begin);
+                    }
+
+                    Step = 6;
+                    FileStream.Read(ImageBuffer, 0, (int)Length);
+
+                    Step = 7;
+                    Serial.SendData(ImageBuffer);
+                }
+            }
+            catch (Exception Ex)
+            {
+                LogFile.LogException(Ex, LogType.FileAndConsole, Step.ToString() + " 0x" + Offset.ToString("X8") + " 0x" + Length.ToString("X8"));
+                Result = false;
+            }
+
+            if (Result)
+            {
+                LogFile.Log("Programmer loaded into phone memory", LogType.FileOnly);
+            }
+
+            return Result;
+        }
+
+        public bool Handshake()
+        {
+            bool Result = true;
+
+            try
+            {
+                byte[] Hello = Serial.GetResponse([0x01, 0x00, 0x00, 0x00]);
+
+                // Incoming Hello packet:
+                // 00000001 = Hello command id
+                // xxxxxxxx = Length
+                // xxxxxxxx = Protocol version
+                // xxxxxxxx = Supported version
+                // xxxxxxxx = Max packet length
+                // xxxxxxxx = Expected mode
+                // 6 dwords reserved space
+                LogFile.Log("Protocol: 0x" + ByteOperations.ReadUInt32(Hello, 0x08).ToString("X8"), LogType.FileOnly);
+                LogFile.Log("Supported: 0x" + ByteOperations.ReadUInt32(Hello, 0x0C).ToString("X8"), LogType.FileOnly);
+                LogFile.Log("MaxLength: 0x" + ByteOperations.ReadUInt32(Hello, 0x10).ToString("X8"), LogType.FileOnly);
+                LogFile.Log("Mode: 0x" + ByteOperations.ReadUInt32(Hello, 0x14).ToString("X8"), LogType.FileOnly);
+
+                byte[] HelloResponse = BuildHelloResponsePacket(QualcommSaharaMode.ImageTransferPending);
+
+                byte[] Ready = Serial.SendCommand(HelloResponse, [0x03, 0x00, 0x00, 0x00]);
+            }
+            catch (Exception ex)
+            {
+                LogFile.Log("An unexpected error happened", LogType.FileAndConsole);
+                LogFile.Log(ex.GetType().ToString(), LogType.FileAndConsole);
+                LogFile.Log(ex.Message, LogType.FileAndConsole);
+                LogFile.Log(ex.StackTrace, LogType.FileAndConsole);
+
+                Result = false;
+            }
+
+            return Result;
+        }
+
+        public void ResetSahara()
+        {
+            Serial.SendCommand(BuildCommandPacket(QualcommSaharaCommand.ResetRequest), [0x08, 0x00, 0x00, 0x00]);
+        }
+
+        public void SwitchMode(QualcommSaharaMode Mode)
+        {
+            byte[] SwitchMode = new byte[0x04];
+            ByteOperations.WriteUInt32(SwitchMode, 0x00, (UInt32)Mode);
+            byte[] SwitchModeCommand = BuildCommandPacket(QualcommSaharaCommand.SwitchMode, SwitchMode);
+
+            byte[] ResponsePattern = null;
+            switch (Mode)
+            {
+                case QualcommSaharaMode.ImageTransferPending:
+                    ResponsePattern = [0x04, 0x00, 0x00, 0x00];
+                    break;
+                case QualcommSaharaMode.MemoryDebug:
+                    ResponsePattern = [0x09, 0x00, 0x00, 0x00];
+                    break;
+                case QualcommSaharaMode.Command:
+                    ResponsePattern = [0x0B, 0x00, 0x00, 0x00];
+                    break;
+            }
+            Serial.SendCommand(SwitchModeCommand, ResponsePattern);
+        }
+
+        public void StartProgrammer()
+        {
+            LogFile.Log("Starting programmer", LogType.FileAndConsole);
+            byte[] DoneCommand = BuildCommandPacket(QualcommSaharaCommand.DoneRequest);
+            bool Started = false;
+            int count = 0;
+            do
+            {
+                count++;
+                try
+                {
+                    byte[] DoneResponse = Serial.SendCommand(DoneCommand, [0x06, 0x00, 0x00, 0x00]);
+                    Started = true;
+                }
+                catch (BadConnectionException)
+                {
+                    LogFile.Log("Problem while starting programmer. Attempting again.", LogType.FileAndConsole);
+                }
+            } while (!Started && count < 3);
+            if (count >= 3 && !Started)
+            {
+                LogFile.Log("Maximum number of attempts to start the programmer exceeded.", LogType.FileAndConsole);
+                throw new BadConnectionException();
+            }
+            LogFile.Log("Programmer being launched on phone", LogType.FileOnly);
+        }
+
+        public async Task<bool> LoadProgrammer(string ProgrammerPath)
+        {
+            bool SendImageResult = await Task.Run(() => SendImage(ProgrammerPath));
+            if (!SendImageResult)
+            {
+                return false;
+            }
+
+            await Task.Run(() => StartProgrammer());
+            return true;
+        }
+    }
+}
+
+
+=====[ FILE: QualcommSaharaCommand.cs ]=====
+﻿// Copyright (c) 2018, Rene Lergner - @Heathcliff74xda
+//
+// Permission is hereby granted, free of charge, to any person obtaining a
+// copy of this software and associated documentation files (the "Software"),
+// to deal in the Software without restriction, including without limitation
+// the rights to use, copy, modify, merge, publish, distribute, sublicense,
+// and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
+
+namespace WPinternals
+{
+    internal enum QualcommSaharaCommand : uint
+    {
+        HelloRequest = 0x01,
+        HelloResponse = 0x02,
+        ReadData = 0x03,
+        EndTransfer = 0x04,
+        DoneRequest = 0x05,
+        DoneResponse = 0x06,
+        ResetRequest = 0x07,
+        ResetResponse = 0x08,
+        MemoryDebug = 0x09,
+        MemoryRead = 0x0A,
+        CommandReady = 0x0B,
+        SwitchMode = 0x0C,
+        ExecuteRequest = 0x0D,
+        ExecuteResponse = 0x0E,
+        ExecuteData = 0x0F,
+        MemoryDebug64 = 0x10,
+        MemoryRead64 = 0x11,
+        MemoryReadData64 = 0x12,
+        ResetStateMachineIdentifier = 0x13
+    }
+}
+
+
+=====[ FILE: QualcommSaharaMode.cs ]=====
+﻿// Copyright (c) 2018, Rene Lergner - @Heathcliff74xda
+//
+// Permission is hereby granted, free of charge, to any person obtaining a
+// copy of this software and associated documentation files (the "Software"),
+// to deal in the Software without restriction, including without limitation
+// the rights to use, copy, modify, merge, publish, distribute, sublicense,
+// and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
+
+namespace WPinternals
+{
+    internal enum QualcommSaharaMode : uint
+    {
+        ImageTransferPending = 0x00,
+        ImagetransferComplete = 0x01,
+        MemoryDebug = 0x02,
+        Command = 0x03
+    }
+}
+
+
+=====[ FILE: QualcommSerial.cs ]=====
+﻿// Copyright (c) 2018, Rene Lergner - @Heathcliff74xda
+//
+// Permission is hereby granted, free of charge, to any person obtaining a
+// copy of this software and associated documentation files (the "Software"),
+// to deal in the Software without restriction, including without limitation
+// the rights to use, copy, modify, merge, publish, distribute, sublicense,
+// and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
+
+using MadWizard.WinUSBNet;
+using System;
+using System.IO.Ports;
+using WPinternals.HelperClasses;
+
+namespace WPinternals
+{
+    internal class QualcommSerial : IDisposable
+    {
+        private bool Disposed = false;
+        private readonly SerialPort Port = null;
+        private readonly USBDevice USBDevice = null;
+        private readonly CRC16 CRC16;
+
+        public bool EncodeCommands = true;
+        public bool DecodeResponses = true;
+
+        public QualcommSerial(string DevicePath)
+        {
+            CRC16 = new CRC16(0x1189, 0xFFFF, 0xFFFF);
+
+            string[] DevicePathElements = DevicePath.Split(['#']);
+            if (string.Equals(DevicePathElements[3], "{86E0D1E0-8089-11D0-9CE4-08003E301F73}", StringComparison.CurrentCultureIgnoreCase))
+            {
+                string PortName = (string)Microsoft.Win32.Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Enum\USB\" + DevicePathElements[1] + @"\" + DevicePathElements[2] + @"\Device Parameters", "PortName", null);
+                if (PortName != null)
+                {
+                    Port = new SerialPort(PortName, 115200)
+                    {
+                        ReadTimeout = 1000,
+                        WriteTimeout = 1000
+                    };
+                    Port.Open();
+                }
+            }
+            else
+            {
+                try
+                {
+                    this.USBDevice = new USBDevice(DevicePath);
+                }
+                catch (Exception ex)
+                {
+                    LogFile.LogException(ex, LogType.FileOnly);
+                }
+            }
+        }
+
+        public void SendData(byte[] Data)
+        {
+            byte[] FormattedData = EncodeCommands ? FormatCommand(Data) : Data;
+            Port?.Write(FormattedData, 0, FormattedData.Length);
+            if (USBDevice != null)
+            {
+                USBDevice.OutputPipe.Write(FormattedData);
+            }
+        }
+
+        public byte[] SendCommand(byte[] Command, byte[] ResponsePattern)
+        {
+            byte[] FormattedCommand = EncodeCommands ? FormatCommand(Command) : Command;
+            Port?.Write(FormattedCommand, 0, FormattedCommand.Length);
+            if (USBDevice != null)
+            {
+                USBDevice.OutputPipe.Write(FormattedCommand);
+            }
+
+            return GetResponse(ResponsePattern);
+        }
+
+        internal byte[] GetResponse(byte[] ResponsePattern, int Length = 0x2000)
+        {
+            byte[] ResponseBuffer = new byte[Length];
+            Length = 0;
+            bool IsIncomplete = false;
+
+            do
+            {
+                IsIncomplete = false;
+
+                try
+                {
+                    int BytesRead = 0;
+
+                    if (Port != null)
+                    {
+                        BytesRead = Port.Read(ResponseBuffer, Length, ResponseBuffer.Length - Length);
+                    }
+
+                    if (USBDevice != null)
+                    {
+                        BytesRead = USBDevice.InputPipe.Read(ResponseBuffer);
+                    }
+
+                    if (BytesRead == 0)
+                    {
+                        LogFile.Log("Emergency mode of phone is ignoring us", LogType.FileAndConsole);
+                        throw new BadMessageException();
+                    }
+
+                    Length += BytesRead;
+                    byte[] DecodedResponse;
+                    if (DecodeResponses)
+                    {
+                        DecodedResponse = DecodeResponse(ResponseBuffer, (UInt32)Length);
+                    }
+                    else
+                    {
+                        DecodedResponse = new byte[Length];
+                        Buffer.BlockCopy(ResponseBuffer, 0, DecodedResponse, 0, Length);
+                    }
+
+                    if (ResponsePattern != null)
+                    {
+                        for (int i = 0; i < ResponsePattern.Length; i++)
+                        {
+                            if (DecodedResponse[i] != ResponsePattern[i])
+                            {
+                                byte[] LogResponse = new byte[DecodedResponse.Length < 0x10 ? DecodedResponse.Length : 0x10];
+                                LogFile.Log("Qualcomm serial response: " + Converter.ConvertHexToString(LogResponse, ""), LogType.FileOnly);
+                                LogFile.Log("Expected: " + Converter.ConvertHexToString(ResponsePattern, ""), LogType.FileOnly);
+                                throw new BadMessageException();
+                            }
+                        }
+                    }
+
+                    return DecodedResponse;
+                }
+                catch (IncompleteMessageException)
+                {
+                    IsIncomplete = true;
+                }
+                catch (Exception ex) // Will be rethrown as BadConnectionException
+                {
+                    LogFile.LogException(ex, LogType.FileOnly);
+                }
+            }
+            while (IsIncomplete);
+
+            Port?.DiscardInBuffer();
+            if (USBDevice != null)
+            {
+                USBDevice.InputPipe.Flush();
+            }
+
+            throw new BadConnectionException();
+        }
+
+        private byte[] FormatCommand(byte[] Command)
+        {
+            if ((Command == null) || (Command.Length == 0))
+            {
+                throw new BadMessageException();
+            }
+
+            byte[] Decoded = new byte[(Command.Length * 2) + 4];
+            int Length = 0;
+
+            Decoded[Length++] = 0x7E;
+
+            for (int i = 0; i < Command.Length; i++)
+            {
+                if ((Command[i] == 0x7D) || (Command[i] == 0x7E))
+                {
+                    Decoded[Length++] = 0x7D;
+                    Decoded[Length++] = (byte)(Command[i] ^ 0x20);
+                }
+                else
+                {
+                    Decoded[Length++] = Command[i];
+                }
+            }
+
+            UInt16 Checksum = CRC16.CalculateChecksum(Command);
+            if (((byte)(Checksum & 0xFF) == 0x7D) || ((byte)(Checksum & 0xFF) == 0x7E))
+            {
+                Decoded[Length++] = 0x7D;
+                Decoded[Length++] = (byte)((Checksum & 0xFF) ^ 0x20);
+            }
+            else
+            {
+                Decoded[Length++] = (byte)(Checksum & 0xFF);
+            }
+
+            if (((byte)(Checksum >> 8) == 0x7D) || ((byte)(Checksum >> 8) == 0x7E))
+            {
+                Decoded[Length++] = 0x7D;
+                Decoded[Length++] = (byte)((Checksum >> 8) ^ 0x20);
+            }
+            else
+            {
+                Decoded[Length++] = (byte)(Checksum >> 8);
+            }
+
+            Decoded[Length++] = 0x7E;
+
+            if (Length > 0)
+            {
+                byte[] Result = new byte[Length];
+                Buffer.BlockCopy(Decoded, 0, Result, 0, Length);
+                return Result;
+            }
+            else
+            {
+                return null;
+            }
+        }
+
+        private byte[] DecodeResponse(byte[] Response, UInt32 Length)
+        {
+            if ((Response == null) || (Response.Length == 0) || (Response[0] != 0x7E))
+            {
+                throw new BadMessageException();
+            }
+
+            UInt32 SourceLength = Length;
+            Length = 0;
+            UInt32 SourcePos = 1;
+
+            byte[] Message = new byte[SourceLength];
+
+            while (SourcePos < SourceLength)
+            {
+                if (Response[SourcePos] == 0x7E)
+                {
+                    break;
+                }
+
+                Message[Length++] = Response[SourcePos] == 0x7D ? (byte)(Response[++SourcePos] ^ 0x20) : Response[SourcePos];
+
+                SourcePos++;
+            }
+
+            if (SourcePos == SourceLength)
+            {
+                throw new IncompleteMessageException();
+            }
+
+            if (Length < 3)
+            {
+                throw new BadMessageException();
+            }
+
+            byte[] TrimmedMessage = new byte[Length - 2];
+            Buffer.BlockCopy(Message, 0, TrimmedMessage, 0, (int)(Length - 2));
+
+            UInt16 Checksum = CRC16.CalculateChecksum(TrimmedMessage);
+            if (((byte)(Checksum & 0xFF) != Message[Length - 2]) || ((byte)(Checksum >> 8) != Message[Length - 1]))
+            {
+                throw new BadMessageException();
+            }
+
+            return TrimmedMessage;
+        }
+
+        public void Dispose()
+        {
+            Dispose(true);
+            GC.SuppressFinalize(this);
+        }
+
+        ~QualcommSerial()
+        {
+            Dispose(false);
+        }
+
+        public void Close()
+        {
+            Port?.Close();
+            USBDevice?.Dispose();
+        }
+
+        protected virtual void Dispose(bool disposing)
+        {
+            if (Disposed)
+            {
+                return;
+            }
+
+            if (disposing)
+            {
+                // Other disposables
+            }
+
+            // Clean unmanaged resources here.
+            Close();
+
+            Disposed = true;
+        }
+
+        internal void SetTimeOut(int v)
+        {
+            if (USBDevice != null)
+            {
+                USBDevice.ControlPipeTimeout = v;
+            }
+
+            if (Port != null)
+            {
+                Port.ReadTimeout = v;
+                Port.WriteTimeout = v;
+            }
+        }
+    }
+
+    public class IncompleteMessageException : Exception { public IncompleteMessageException() { } public IncompleteMessageException(string message) : base(message) { } public IncompleteMessageException(string message, Exception innerException) : base(message, innerException) { } }
+    public class BadMessageException : Exception { public BadMessageException() { } public BadMessageException(string message) : base(message) { } public BadMessageException(string message, Exception innerException) : base(message, innerException) { } }
+    public class BadConnectionException : Exception { public BadConnectionException() { } public BadConnectionException(string message) : base(message) { } public BadConnectionException(string message, Exception innerException) : base(message, innerException) { } }
+
+    public class CRC16
+    {
+        private readonly UInt16[] ChecksumTable =
+            [
+                0x0000, 0x1189, 0x2312, 0x329b, 0x4624, 0x57ad, 0x6536, 0x74bf,
+                0x8c48, 0x9dc1, 0xaf5a, 0xbed3, 0xca6c, 0xdbe5, 0xe97e, 0xf8f7,
+                0x1081, 0x0108, 0x3393, 0x221a, 0x56a5, 0x472c, 0x75b7, 0x643e,
+                0x9cc9, 0x8d40, 0xbfdb, 0xae52, 0xdaed, 0xcb64, 0xf9ff, 0xe876,
+                0x2102, 0x308b, 0x0210, 0x1399, 0x6726, 0x76af, 0x4434, 0x55bd,
+                0xad4a, 0xbcc3, 0x8e58, 0x9fd1, 0xeb6e, 0xfae7, 0xc87c, 0xd9f5,
+                0x3183, 0x200a, 0x1291, 0x0318, 0x77a7, 0x662e, 0x54b5, 0x453c,
+                0xbdcb, 0xac42, 0x9ed9, 0x8f50, 0xfbef, 0xea66, 0xd8fd, 0xc974,
+                0x4204, 0x538d, 0x6116, 0x709f, 0x0420, 0x15a9, 0x2732, 0x36bb,
+                0xce4c, 0xdfc5, 0xed5e, 0xfcd7, 0x8868, 0x99e1, 0xab7a, 0xbaf3,
+                0x5285, 0x430c, 0x7197, 0x601e, 0x14a1, 0x0528, 0x37b3, 0x263a,
+                0xdecd, 0xcf44, 0xfddf, 0xec56, 0x98e9, 0x8960, 0xbbfb, 0xaa72,
+                0x6306, 0x728f, 0x4014, 0x519d, 0x2522, 0x34ab, 0x0630, 0x17b9,
+                0xef4e, 0xfec7, 0xcc5c, 0xddd5, 0xa96a, 0xb8e3, 0x8a78, 0x9bf1,
+                0x7387, 0x620e, 0x5095, 0x411c, 0x35a3, 0x242a, 0x16b1, 0x0738,
+                0xffcf, 0xee46, 0xdcdd, 0xcd54, 0xb9eb, 0xa862, 0x9af9, 0x8b70,
+                0x8408, 0x9581, 0xa71a, 0xb693, 0xc22c, 0xd3a5, 0xe13e, 0xf0b7,
+                0x0840, 0x19c9, 0x2b52, 0x3adb, 0x4e64, 0x5fed, 0x6d76, 0x7cff,
+                0x9489, 0x8500, 0xb79b, 0xa612, 0xd2ad, 0xc324, 0xf1bf, 0xe036,
+                0x18c1, 0x0948, 0x3bd3, 0x2a5a, 0x5ee5, 0x4f6c, 0x7df7, 0x6c7e,
+                0xa50a, 0xb483, 0x8618, 0x9791, 0xe32e, 0xf2a7, 0xc03c, 0xd1b5,
+                0x2942, 0x38cb, 0x0a50, 0x1bd9, 0x6f66, 0x7eef, 0x4c74, 0x5dfd,
+                0xb58b, 0xa402, 0x9699, 0x8710, 0xf3af, 0xe226, 0xd0bd, 0xc134,
+                0x39c3, 0x284a, 0x1ad1, 0x0b58, 0x7fe7, 0x6e6e, 0x5cf5, 0x4d7c,
+                0xc60c, 0xd785, 0xe51e, 0xf497, 0x8028, 0x91a1, 0xa33a, 0xb2b3,
+                0x4a44, 0x5bcd, 0x6956, 0x78df, 0x0c60, 0x1de9, 0x2f72, 0x3efb,
+                0xd68d, 0xc704, 0xf59f, 0xe416, 0x90a9, 0x8120, 0xb3bb, 0xa232,
+                0x5ac5, 0x4b4c, 0x79d7, 0x685e, 0x1ce1, 0x0d68, 0x3ff3, 0x2e7a,
+                0xe70e, 0xf687, 0xc41c, 0xd595, 0xa12a, 0xb0a3, 0x8238, 0x93b1,
+                0x6b46, 0x7acf, 0x4854, 0x59dd, 0x2d62, 0x3ceb, 0x0e70, 0x1ff9,
+                0xf78f, 0xe606, 0xd49d, 0xc514, 0xb1ab, 0xa022, 0x92b9, 0x8330,
+                0x7bc7, 0x6a4e, 0x58d5, 0x495c, 0x3de3, 0x2c6a, 0x1ef1, 0x0f78
+            ];
+
+        private readonly UInt16 Seed, FinalXor;
+
+        public CRC16(UInt16 Polynomial, UInt16 Seed, UInt16 FinalXor)
+        {
+            this.Seed = Seed;
+            this.FinalXor = FinalXor;
+        }
+
+        public UInt16 CalculateChecksum(byte[] Bytes)
+        {
+            UInt16 Crc = Seed;
+            for (int i = 0; i < Bytes.Length; ++i)
+            {
+                Crc = (UInt16)((Crc >> 8) ^ ChecksumTable[(byte)(Crc ^ Bytes[i])]); // Qualcomm implementation
+            }
+            return (UInt16)(Crc ^ FinalXor);
+        }
+    }
+}
+
+
+=====[ FILE: TestCode_RecoverBadGPT_example.cs ]=====
+﻿// Copyright (c) 2018, Rene Lergner - @Heathcliff74xda
+//
+// Permission is hereby granted, free of charge, to any person obtaining a
+// copy of this software and associated documentation files (the "Software"),
+// to deal in the Software without restriction, including without limitation
+// the rights to use, copy, modify, merge, publish, distribute, sublicense,
+// and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
+using WPinternals.HelperClasses;
+using WPinternals.Models.UEFIApps.Flash;
+
+namespace WPinternals
+{
+    internal static class TestCode
+    {
+        internal static async Task Test(System.Threading.SynchronizationContext UIContext)
+        {
+            // To avoid warnings when there is no code here.
+            await Task.Run(() => { });
+
+            // PhoneNotifierViewModel Notifier = new PhoneNotifierViewModel();
+            // Notifier.Start();
+            // await SwitchModeViewModel.SwitchTo(Notifier, PhoneInterfaces.Lumia_MassStorage);
+            // MassStorage MassStorage = (MassStorage)Notifier.CurrentModel;
+        }
+
+        internal static async Task RecoverBadGPT(string GPTPath, string LoadersPath)
+        {
+            byte[] GPT = File.ReadAllBytes(GPTPath);
+
+            PhoneNotifierViewModel PhoneNotifier = new();
+            PhoneNotifier.Start();
+            await SwitchModeViewModel.SwitchTo(PhoneNotifier, PhoneInterfaces.Qualcomm_Download);
+
+            byte[] RootKeyHash = null;
+            if (PhoneNotifier.CurrentInterface == PhoneInterfaces.Qualcomm_Download)
+            {
+                RootKeyHash = new QualcommDownload((QualcommSerial)PhoneNotifier.CurrentModel).GetRKH();
+            }
+
+            List<QualcommPartition> PossibleLoaders = null;
+            if (PhoneNotifier.CurrentInterface == PhoneInterfaces.Qualcomm_Download)
+            {
+                try
+                {
+                    PossibleLoaders = QualcommLoaders.GetPossibleLoadersForRootKeyHash(LoadersPath, RootKeyHash);
+                    if (PossibleLoaders.Count == 0)
+                    {
+                        throw new Exception("Error: No matching loaders found for RootKeyHash.");
+                    }
+                }
+                catch (Exception Ex)
+                {
+                    LogFile.LogException(Ex);
+                    throw new Exception("Error: Unexpected error during scanning for loaders.");
+                }
+            }
+
+            QualcommSerial Serial = (QualcommSerial)PhoneNotifier.CurrentModel;
+            QualcommDownload Download = new(Serial);
+
+            if (Download.IsAlive())
+            {
+                int Attempt = 1;
+                bool Result = false;
+                foreach (QualcommPartition Loader in PossibleLoaders)
+                {
+                    LogFile.Log("Attempt " + Attempt.ToString(), LogType.ConsoleOnly);
+
+                    try
+                    {
+                        Download.SendToPhoneMemory(0x2A000000, Loader.Binary);
+                        Download.StartBootloader(0x2A000000);
+                        Result = true;
+                        LogFile.Log("Loader sent successfully", LogType.ConsoleOnly);
+                    }
+                    catch { }
+
+                    if (Result)
+                    {
+                        break;
+                    }
+
+                    Attempt++;
+                }
+                Serial.Close();
+
+                if (!Result)
+                {
+                    LogFile.Log("Loader failed", LogType.ConsoleOnly);
+                }
+            }
+            else
+            {
+                LogFile.Log("Failed to communicate to Qualcomm Emergency Download mode", LogType.ConsoleOnly);
+                throw new BadConnectionException();
+            }
+
+            if (PhoneNotifier.CurrentInterface != PhoneInterfaces.Qualcomm_Flash)
+            {
+                await PhoneNotifier.WaitForArrival();
+            }
+
+            if (PhoneNotifier.CurrentInterface != PhoneInterfaces.Qualcomm_Flash)
+            {
+                throw new WPinternalsException("Phone failed to switch to emergency flash mode.");
+            }
+
+            // Flash bootloader
+            QualcommSerial Serial2 = (QualcommSerial)PhoneNotifier.CurrentModel;
+            Serial2.EncodeCommands = false;
+
+            QualcommFlasher Flasher = new(Serial2);
+
+            Flasher.Hello();
+            Flasher.SetSecurityMode(0);
+            Flasher.OpenPartition(0x21);
+
+            LogFile.Log("Partition opened.", LogType.ConsoleOnly);
+
+            LogFile.Log("Flash GPT at 0x" + ((UInt32)0x200).ToString("X8"), LogType.ConsoleOnly);
+            Flasher.Flash(0x200, GPT, 0, 0x41FF); // Bad bounds-check in the flash-loader prohibits to write the last byte.
+
+            Flasher.ClosePartition();
+
+            LogFile.Log("Partition closed. Flashing ready. Rebooting.");
+
+            Flasher.Reboot();
+
+            Flasher.CloseSerial();
+        }
+
+        internal static async Task RewriteGPT(string GPTPath)
+        {
+            PhoneNotifierViewModel Notifier = new();
+            Notifier.Start();
+            await SwitchModeViewModel.SwitchTo(Notifier, PhoneInterfaces.Lumia_MassStorage);
+            MassStorage MassStorage = (MassStorage)Notifier.CurrentModel;
+
+            LogFile.Log("Writing GPT to the device.", LogType.ConsoleOnly);
+            MassStorage.WriteSectors(1, GPTPath);
+        }
+
+        internal static async Task RewriteMBRGPT()
+        {
+            FFU FFU = new(@"E:\Device Backups\Alpha\9200_1230.0025.9200.9825\RX100_9825.ffu");
+            const string GPTPath = @"E:\Device Backups\Alpha\9200_1230.0025.9200.9825\CorrectGPT.bin";
+
+            PhoneNotifierViewModel Notifier = new();
+            Notifier.Start();
+            await SwitchModeViewModel.SwitchTo(Notifier, PhoneInterfaces.Lumia_MassStorage);
+            MassStorage MassStorage = (MassStorage)Notifier.CurrentModel;
+
+            byte[] MBR = FFU.GetSectors(0, 1);
+            LogFile.Log("Writing MBR to the device.", LogType.ConsoleOnly);
+            MassStorage.WriteSectors(0, MBR);
+
+            LogFile.Log("Writing GPT to the device.", LogType.ConsoleOnly);
+            MassStorage.WriteSectors(1, GPTPath);
+        }
+
+        internal static async Task RewriteParts(string PartPath)
+        {
+            PhoneNotifierViewModel Notifier = new();
+            Notifier.Start();
+            await SwitchModeViewModel.SwitchTo(Notifier, PhoneInterfaces.Lumia_MassStorage);
+            MassStorage MassStorage = (MassStorage)Notifier.CurrentModel;
+
+            foreach (string part in Directory.EnumerateFiles(PartPath))
+            {
+                string partname = part.Split('\\').Last().Replace(".img", "");
+                try
+                {
+                    LogFile.Log($"Writing {partname} to the device.", LogType.ConsoleOnly);
+
+                    LogFile.Log("", LogType.ConsoleOnly);
+
+                    MassStorage.RestorePartition(part, partname, (v, t) => LogFile.Log("Progress: " + v + "%", LogType.ConsoleOnly));
+                    LogFile.Log("", LogType.ConsoleOnly);
+                }
+                catch (Exception ex)
+                {
+                    LogFile.Log("An unexpected error happened", LogType.FileAndConsole);
+                    LogFile.Log(ex.GetType().ToString(), LogType.FileAndConsole);
+                    LogFile.Log(ex.Message, LogType.FileAndConsole);
+                    LogFile.Log(ex.StackTrace, LogType.FileAndConsole);
+
+                    LogFile.Log("", LogType.ConsoleOnly);
+                    LogFile.Log($"Failed writing {partname} to the device.", LogType.ConsoleOnly);
+                }
+            }
+        }
+
+        internal static void PatchImg(string dump)
+        {
+            using FileStream fil = File.Open(dump, FileMode.Open);
+            byte[] gptbuffer = new byte[0x4200];
+
+            fil.Seek(0x200, SeekOrigin.Begin);
+            fil.Read(gptbuffer, 0, 0x4200);
+
+            uint BackupLBA = ByteOperations.ReadUInt32(gptbuffer, 0x20);
+            uint LastUsableLBA = ByteOperations.ReadUInt32(gptbuffer, 0x30);
+
+            LogFile.Log("Previous BackupLBA: " + BackupLBA, LogType.ConsoleOnly);
+            LogFile.Log("Previous LastUsableLBA: " + LastUsableLBA, LogType.ConsoleOnly);
+
+            const uint NewBackupLBA = 62078975u;
+            const uint NewLastUsableLBA = 62078942u;
+
+            ByteOperations.WriteUInt32(gptbuffer, 0x20, NewBackupLBA);
+            ByteOperations.WriteUInt32(gptbuffer, 0x30, NewLastUsableLBA);
+
+            uint HeaderSize = ByteOperations.ReadUInt32(gptbuffer, 0x0C);
+            uint PrevCRC = ByteOperations.ReadUInt32(gptbuffer, 0x10);
+
+            LogFile.Log("Previous CRC: " + PrevCRC, LogType.ConsoleOnly);
+
+            ByteOperations.WriteUInt32(gptbuffer, 0x10, 0);
+            uint NewCRC = ByteOperations.CRC32(gptbuffer, 0, HeaderSize);
+
+            LogFile.Log("New CRC: " + NewCRC, LogType.ConsoleOnly);
+
+            ByteOperations.WriteUInt32(gptbuffer, 0x10, NewCRC);
+
+            LogFile.Log("Writing", LogType.ConsoleOnly);
+
+            fil.Seek(0x200, SeekOrigin.Begin);
+            fil.Write(gptbuffer, 0, 0x4200);
+
+            LogFile.Log("Done!", LogType.ConsoleOnly);
+        }
+
+        internal static async Task TestProgrammer(System.Threading.SynchronizationContext UIContext, string ProgrammerPath)
+        {
+            LogFile.BeginAction("TestProgrammer");
+            try
+            {
+                LogFile.Log("Starting Firehose Test", LogType.FileAndConsole);
+
+                PhoneNotifierViewModel Notifier = new();
+                UIContext.Send(s => Notifier.Start(), null);
+                if (Notifier.CurrentInterface == PhoneInterfaces.Qualcomm_Download)
+                {
+                    LogFile.Log("Phone found in emergency mode", LogType.FileAndConsole);
+                }
+                else
+                {
+                    LogFile.Log("Phone needs to be switched to emergency mode.", LogType.FileAndConsole);
+                    await SwitchModeViewModel.SwitchTo(Notifier, PhoneInterfaces.Lumia_Flash);
+                    LumiaFlashAppPhoneInfo Info = ((LumiaFlashAppModel)Notifier.CurrentModel).ReadPhoneInfo();
+                    Info.Log(LogType.ConsoleOnly);
+                    await SwitchModeViewModel.SwitchTo(Notifier, PhoneInterfaces.Qualcomm_Download);
+                    if (Notifier.CurrentInterface != PhoneInterfaces.Qualcomm_Download)
+                    {
+                        throw new WPinternalsException("Switching mode failed.", "Could not switch the phone to Qualcomm Emergency 9008.");
+                    }
+
+                    LogFile.Log("Phone is in emergency mode.", LogType.FileAndConsole);
+                }
+
+                // Send and start programmer
+                QualcommSerial Serial = (QualcommSerial)Notifier.CurrentModel;
+                QualcommSahara Sahara = new(Serial);
+                QualcommFirehose Firehose = new(Serial);
+
+                if (await Sahara.LoadProgrammer(ProgrammerPath) && await Firehose.Reset())
+                {
+                    LogFile.Log("Emergency programmer test succeeded", LogType.FileAndConsole);
+                }
+                else
+                {
+                    LogFile.Log("Emergency programmer test failed", LogType.FileAndConsole);
+                }
+            }
+            catch (Exception Ex)
+            {
+                LogFile.LogException(Ex);
+            }
+            finally
+            {
+                LogFile.EndAction("TestProgrammer");
+            }
+        }
+    }
+}
+
+
+=====[ FILE: Emergency_flow_excerpts.txt ]=====
+EXCERPTS: how the original drives emergency mode (WPinternals, MIT, (c) Rene Lergner). Unmodified line ranges.
+
+
+=====[ ViewModels/LumiaUnlockBootloaderViewModel.cs lines 205-260 ]=====
+        }
+
+        private static void SendLoader(PhoneNotifierViewModel PhoneNotifier, List<QualcommPartition> PossibleLoaders)
+        {
+            // Assume 9008 mode
+            if (!((PhoneNotifier.CurrentModel is QualcommSerial) && (PossibleLoaders?.Count > 0)))
+            {
+                return;
+            }
+
+            LogFile.Log("Sending loader");
+
+            QualcommSerial Serial = (QualcommSerial)PhoneNotifier.CurrentModel;
+            QualcommDownload Download = new(Serial);
+            if (Download.IsAlive())
+            {
+                int Attempt = 1;
+                bool Result = false;
+                foreach (QualcommPartition Loader in PossibleLoaders)
+                {
+                    LogFile.Log("Attempt " + Attempt.ToString());
+
+                    try
+                    {
+                        Download.SendToPhoneMemory(0x2A000000, Loader.Binary);
+                        Download.StartBootloader(0x2A000000);
+                        Result = true;
+                        LogFile.Log("Loader sent successfully");
+                    }
+                    catch (Exception ex)
+                    {
+                        LogFile.LogException(ex, LogType.FileOnly);
+                    }
+
+                    if (Result)
+                    {
+                        break;
+                    }
+
+                    Attempt++;
+                }
+                Serial.Close();
+
+                if (!Result)
+                {
+                    LogFile.Log("Loader failed");
+                }
+            }
+            else
+            {
+                LogFile.Log("Failed to communicate to Qualcomm Emergency Download mode");
+                throw new BadConnectionException();
+            }
+        }
+
+        internal static async Task LumiaV2RelockUEFI(PhoneNotifierViewModel Notifier, string FFUPath = null, bool DoResetFirst = true, SetWorkingStatus SetWorkingStatus = null, UpdateWorkingStatus UpdateWorkingStatus = null, ExitSuccess ExitSuccess = null, ExitFailure ExitFailure = null)
+
+
+=====[ ViewModels/LumiaUnlockBootloaderViewModel.cs lines 565-600 ]=====
+
+#if DUMPPARTITIONS
+                    try
+                    {
+                        File.WriteAllBytes(DumpFilePrefix + "03.bin", SBL1.Binary); // Original SBL1
+                    }
+                    catch (Exception Ex)
+                    {
+                        LogFile.LogException(Ex);
+                        throw new Exception("Error: Writing binary for logging failed.");
+                    }
+#endif
+
+                byte[] RootKeyHash = null;
+                if (Notifier.CurrentInterface == PhoneInterfaces.Qualcomm_Download)
+                {
+                    QualcommDownload Download = new((QualcommSerial)Notifier.CurrentModel);
+                    RootKeyHash = Download.GetRKH();
+                }
+                else if (Notifier.CurrentInterface != PhoneInterfaces.Qualcomm_Flash)
+                {
+                    RootKeyHash = ((LumiaFlashAppModel)Notifier.CurrentModel).ReadParam("RRKH");
+                }
+
+                if (Notifier.CurrentInterface != PhoneInterfaces.Qualcomm_Flash)
+                {
+                    if (RootKeyHash == null)
+                    {
+                        throw new Exception("Error: Root Key Hash could not be retrieved from the phone.");
+                    }
+
+                    // Make sure the RootKeyHash is not blank
+                    // If the RootKeyHash is blank, this is an engineering device, and it will accept any RKH
+                    // We expect the user to know what he is doing in such case and we will ignore checks
+                    if (!StructuralComparisons.StructuralEqualityComparer.Equals(RootKeyHash, new byte[RootKeyHash.Length]))
+                    {
+
+
+=====[ ViewModels/LumiaUnlockBootloaderViewModel.cs lines 680-710 ]=====
+                    }
+                    catch (Exception Ex)
+                    {
+                        LogFile.LogException(Ex);
+                        throw new Exception("Error: Writing binary for logging failed.");
+                    }
+#endif
+
+                byte[] UEFI = UEFIPartition.Binary;
+
+                List<QualcommPartition> PossibleLoaders = null;
+                if (!IsBootLoaderUnlocked || Notifier.CurrentInterface == PhoneInterfaces.Qualcomm_Download)
+                {
+                    try
+                    {
+                        PossibleLoaders = QualcommLoaders.GetPossibleLoadersForRootKeyHash(LoadersPath, RootKeyHash);
+                        if (PossibleLoaders.Count == 0)
+                        {
+                            throw new Exception("Error: No matching loaders found for RootKeyHash.");
+                        }
+                    }
+                    catch (Exception Ex)
+                    {
+                        LogFile.LogException(Ex);
+                        throw new Exception("Error: Unexpected error during scanning for loaders.");
+                    }
+                }
+
+                if (IsBootLoaderUnlocked)
+                // Flash phone in Flash app
+                {
+
+
+=====[ ViewModels/LumiaUnlockBootloaderViewModel.cs lines 770-830 ]=====
+                    QualcommSerial Serial = (QualcommSerial)Notifier.CurrentModel;
+                    Serial.EncodeCommands = false;
+
+                    QualcommFlasher Flasher = new(Serial);
+
+                    UInt64 TotalSectorCount = (UInt64)1 + 0x21 + 1 +
+                        (UInt64)(SBL2.Length / 0x200) +
+                        (UInt64)(SBL3.Length / 0x200) +
+                        (UInt64)(UEFI.Length / 0x200) +
+                        NewGPT.GetPartition("SBL1").SizeInSectors - 1 +
+                        NewGPT.GetPartition("TZ").SizeInSectors +
+                        NewGPT.GetPartition("RPM").SizeInSectors +
+                        NewGPT.GetPartition("WINSECAPP").SizeInSectors;
+
+                    SetWorkingStatus("Flashing original bootloader...", MaxProgressValue: 100, Status: WPinternalsStatus.Flashing);
+                    ProgressUpdater Progress = new(TotalSectorCount, (int ProgressPercentage, TimeSpan? TimeSpan) => UpdateWorkingStatus("Flashing original bootloader...", CurrentProgressValue: (ulong)ProgressPercentage, Status: WPinternalsStatus.Flashing));
+
+                    Flasher.Hello();
+                    Flasher.SetSecurityMode(0);
+                    Flasher.OpenPartition(0x21);
+
+                    LogFile.Log("Partition opened.");
+
+                    byte[] MBR = FFU.GetSectors(0, 1);
+
+                    LogFile.Log("Flash MBR at 0x" + ((UInt32)0).ToString("X8"));
+                    Flasher.Flash(0, MBR, Progress, 0, 0x200);
+
+                    LogFile.Log("Flash GPT at 0x" + ((UInt32)0x200).ToString("X8"));
+                    Flasher.Flash(0x200, GPT, Progress, 0, 0x41FF); // Bad bounds-check in the flash-loader prohibits to write the last byte.
+
+                    LogFile.Log("Flash SBL2 at 0x" + ((UInt32)NewGPT.GetPartition("SBL2").FirstSector * 0x200).ToString("X8"));
+                    Flasher.Flash((uint)NewGPT.GetPartition("SBL2").FirstSector * 0x200, SBL2, Progress);
+                    LogFile.Log("Flash SBL3 at 0x" + ((UInt32)NewGPT.GetPartition("SBL3").FirstSector * 0x200).ToString("X8"));
+                    Flasher.Flash((uint)NewGPT.GetPartition("SBL3").FirstSector * 0x200, SBL3, Progress);
+                    LogFile.Log("Flash UEFI at 0x" + ((UInt32)NewGPT.GetPartition("UEFI").FirstSector * 0x200).ToString("X8"));
+                    Flasher.Flash((uint)NewGPT.GetPartition("UEFI").FirstSector * 0x200, UEFI, Progress);
+
+                    // To minimize risk of brick also flash these partitions:
+                    LogFile.Log("Flash SBL1 at 0x" + ((UInt32)NewGPT.GetPartition("SBL1").FirstSector * 0x200).ToString("X8"));
+                    Flasher.Flash((uint)NewGPT.GetPartition("SBL1").FirstSector * 0x200, FFU.GetPartition("SBL1"), Progress, 0, ((UInt32)NewGPT.GetPartition("SBL1").SizeInSectors - 1) * 0x200);
+                    LogFile.Log("Flash TZ at 0x" + ((UInt32)NewGPT.GetPartition("TZ").FirstSector * 0x200).ToString("X8"));
+                    Flasher.Flash((uint)NewGPT.GetPartition("TZ").FirstSector * 0x200, FFU.GetPartition("TZ"), Progress);
+                    LogFile.Log("Flash RPM at 0x" + ((UInt32)NewGPT.GetPartition("RPM").FirstSector * 0x200).ToString("X8"));
+                    Flasher.Flash((uint)NewGPT.GetPartition("RPM").FirstSector * 0x200, FFU.GetPartition("RPM"), Progress);
+
+                    // Workaround for bad bounds-check in flash-loader
+                    UInt32 Length = (UInt32)FFU.GetPartition("WINSECAPP").Length;
+                    UInt32 Start = (UInt32)NewGPT.GetPartition("WINSECAPP").FirstSector * 0x200;
+                    if ((Start + Length) > 0x1E7FE00)
+                    {
+                        Length = 0x1E7FE00 - Start;
+                    }
+
+                    LogFile.Log("Flash WINSECAPP at 0x" + ((UInt32)NewGPT.GetPartition("WINSECAPP").FirstSector * 0x200).ToString("X8"));
+                    Flasher.Flash(Start, FFU.GetPartition("WINSECAPP"), Progress, 0, Length);
+
+                    Flasher.ClosePartition();
+
+                    LogFile.Log("Partition closed. Flashing ready. Rebooting.");
+
+
+
+=====[ ViewModels/LumiaV2UnlockBootViewModel.cs lines 765-800 ]=====
+                    UpdateWorkingStatus("Initializing flash...", null, null);
+
+                    await Notifier.WaitForArrival();
+                }
+                if (Notifier.CurrentInterface == PhoneInterfaces.Qualcomm_Download)
+                {
+                    bool FailedToStartProgrammer = false;
+                    if (ProgrammerPath != null)
+                    {
+                        QualcommSahara Sahara = new((QualcommSerial)Notifier.CurrentModel);
+                        QualcommFirehose Firehose = new((QualcommSerial)Notifier.CurrentModel);
+                        try
+                        {
+                            await Sahara.LoadProgrammer(ProgrammerPath);
+                            await Firehose.Reset();
+                            await Notifier.WaitForArrival();
+                        }
+                        catch (BadConnectionException)
+                        {
+                            FailedToStartProgrammer = true;
+                        }
+                        catch (Exception ex)
+                        {
+                            LogFile.Log("An unexpected error happened", LogType.FileAndConsole);
+                            LogFile.Log(ex.GetType().ToString(), LogType.FileAndConsole);
+                            LogFile.Log(ex.Message, LogType.FileAndConsole);
+                            LogFile.Log(ex.StackTrace, LogType.FileAndConsole);
+                            FailedToStartProgrammer = true;
+                        }
+                    }
+
+                    if (ProgrammerPath == null || FailedToStartProgrammer)
+                    {
+                        ((QualcommSerial)Notifier.CurrentModel).Close(); // Prevent "Resource in use";
+
+                        Timeout = false;

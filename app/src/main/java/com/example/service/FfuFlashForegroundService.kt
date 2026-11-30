@@ -14,6 +14,9 @@ import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.emergency.EmergencyDryRunTicket
+import com.example.emergency.EmergencyFlashResult
+import com.example.emergency.EmergencyOrchestrator
 import com.example.protocol.DryRunTicket
 import com.example.protocol.FlashExecutionResult
 import com.example.protocol.LumiaFlashOrchestrator
@@ -41,6 +44,20 @@ data class FlashServiceTelemetry(
     val etaSeconds: Long? = null,
     val retriesUsed: Int = 0,
     val lastResult: FlashExecutionResult? = null
+)
+
+/**
+ * Real-time telemetry state exposed by [FfuFlashForegroundService] during Qualcomm 9008 Emergency Flash.
+ */
+data class EmergencyFlashServiceTelemetry(
+    val isFlashing: Boolean = false,
+    val stageText: String = "Idle",
+    val percentage: Int = 0,
+    val bytesWritten: Long = 0L,
+    val totalBytes: Long = 0L,
+    val speedMbps: Double = 0.0,
+    val etaSeconds: Long? = null,
+    val lastResult: EmergencyFlashResult? = null
 )
 
 /**
@@ -74,6 +91,22 @@ class FfuFlashForegroundService : Service() {
                 }
                 startForegroundWithType(buildNotification("Initializing Lumia FFU Flash...", 0, 0.0))
                 runFlashInBackground(orchestrator, ticket)
+            }
+
+            ACTION_START_EMERGENCY_FLASH -> {
+                val ticket = pendingEmergencyTicket
+                val orchestrator = activeEmergencyOrchestrator
+                if (ticket == null || orchestrator == null) {
+                    AppLogger.log("FfuFlashForegroundService started without active EmergencyDryRunTicket or EmergencyOrchestrator.")
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                if (flashJob?.isActive == true) {
+                    AppLogger.log("A flash job is already running in ForegroundService.")
+                    return START_NOT_STICKY
+                }
+                startForegroundWithType(buildNotification("Initializing Emergency 9008 Flash...", 0, 0.0))
+                runEmergencyFlashInBackground(orchestrator, ticket)
             }
 
             ACTION_STOP_SERVICE -> {
@@ -147,6 +180,67 @@ class FfuFlashForegroundService : Service() {
                     lastResult = result
                 )
                 updateNotification(finalStage, if (result.succeeded) 100 else _telemetry.value.percentage, result.averageSpeedMbps, ongoing = false)
+            } finally {
+                releaseWakeLockSafely()
+                stopForeground(STOP_FOREGROUND_DETACH)
+                stopSelf()
+            }
+        }
+    }
+
+    private fun runEmergencyFlashInBackground(
+        orchestrator: EmergencyOrchestrator,
+        ticket: EmergencyDryRunTicket
+    ) {
+        acquireWakeLock()
+        _emergencyTelemetry.value = EmergencyFlashServiceTelemetry(
+            isFlashing = true,
+            stageText = "Acquiring wake lock & preparing Emergency 9008 pipeline...",
+            percentage = 0,
+            bytesWritten = 0L,
+            totalBytes = ticket.totalTransferBytes,
+            speedMbps = 0.0,
+            etaSeconds = null,
+            lastResult = null
+        )
+
+        flashJob = serviceScope.launch {
+            try {
+                val result = orchestrator.executeEmergencyFlash(ticket) { stage, pct, written, total, speedMbps, etaSec ->
+                    _emergencyTelemetry.value = EmergencyFlashServiceTelemetry(
+                        isFlashing = true,
+                        stageText = stage,
+                        percentage = pct,
+                        bytesWritten = written,
+                        totalBytes = total,
+                        speedMbps = speedMbps,
+                        etaSeconds = etaSec,
+                        lastResult = null
+                    )
+                    updateNotification(stage, pct, speedMbps)
+                }
+
+                val finalStage = if (result.succeeded) {
+                    "Emergency flash complete (${"%.2f".format(result.averageSpeedMbps)} MB/s)"
+                } else {
+                    "Emergency flash stopped: ${result.summaryMessage}"
+                }
+
+                _emergencyTelemetry.value = _emergencyTelemetry.value.copy(
+                    isFlashing = false,
+                    stageText = finalStage,
+                    percentage = if (result.succeeded) 100 else _emergencyTelemetry.value.percentage,
+                    bytesWritten = result.bytesWritten,
+                    totalBytes = result.totalBytes,
+                    speedMbps = result.averageSpeedMbps,
+                    lastResult = result
+                )
+                updateNotification(
+                    finalStage,
+                    if (result.succeeded) 100 else _emergencyTelemetry.value.percentage,
+                    result.averageSpeedMbps,
+                    ongoing = false
+                )
             } finally {
                 releaseWakeLockSafely()
                 stopForeground(STOP_FOREGROUND_DETACH)
@@ -250,16 +344,26 @@ class FfuFlashForegroundService : Service() {
         private const val CHANNEL_ID = "lumia_ffu_flash_channel"
         private const val NOTIFICATION_ID = 1020
         const val ACTION_START_FLASH = "com.example.service.action.START_FLASH"
+        const val ACTION_START_EMERGENCY_FLASH = "com.example.service.action.START_EMERGENCY_FLASH"
         const val ACTION_STOP_SERVICE = "com.example.service.action.STOP_SERVICE"
 
         private val _telemetry = MutableStateFlow(FlashServiceTelemetry())
         val telemetry: StateFlow<FlashServiceTelemetry> = _telemetry.asStateFlow()
+
+        private val _emergencyTelemetry = MutableStateFlow(EmergencyFlashServiceTelemetry())
+        val emergencyTelemetry: StateFlow<EmergencyFlashServiceTelemetry> = _emergencyTelemetry.asStateFlow()
 
         @Volatile
         private var pendingTicket: DryRunTicket? = null
 
         @Volatile
         private var activeOrchestrator: LumiaFlashOrchestrator? = null
+
+        @Volatile
+        private var pendingEmergencyTicket: EmergencyDryRunTicket? = null
+
+        @Volatile
+        private var activeEmergencyOrchestrator: EmergencyOrchestrator? = null
 
         fun startFlashService(
             context: Context,
@@ -270,6 +374,23 @@ class FfuFlashForegroundService : Service() {
             activeOrchestrator = orchestrator
             val intent = Intent(context, FfuFlashForegroundService::class.java).apply {
                 action = ACTION_START_FLASH
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun startEmergencyFlashService(
+            context: Context,
+            orchestrator: EmergencyOrchestrator,
+            ticket: EmergencyDryRunTicket
+        ) {
+            pendingEmergencyTicket = ticket
+            activeEmergencyOrchestrator = orchestrator
+            val intent = Intent(context, FfuFlashForegroundService::class.java).apply {
+                action = ACTION_START_EMERGENCY_FLASH
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)

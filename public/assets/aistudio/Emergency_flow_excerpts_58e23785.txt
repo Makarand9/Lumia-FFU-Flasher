@@ -1,0 +1,236 @@
+EXCERPTS: how the original drives emergency mode (WPinternals, MIT, (c) Rene Lergner). Unmodified line ranges.
+
+
+=====[ ViewModels/LumiaUnlockBootloaderViewModel.cs lines 205-260 ]=====
+        }
+
+        private static void SendLoader(PhoneNotifierViewModel PhoneNotifier, List<QualcommPartition> PossibleLoaders)
+        {
+            // Assume 9008 mode
+            if (!((PhoneNotifier.CurrentModel is QualcommSerial) && (PossibleLoaders?.Count > 0)))
+            {
+                return;
+            }
+
+            LogFile.Log("Sending loader");
+
+            QualcommSerial Serial = (QualcommSerial)PhoneNotifier.CurrentModel;
+            QualcommDownload Download = new(Serial);
+            if (Download.IsAlive())
+            {
+                int Attempt = 1;
+                bool Result = false;
+                foreach (QualcommPartition Loader in PossibleLoaders)
+                {
+                    LogFile.Log("Attempt " + Attempt.ToString());
+
+                    try
+                    {
+                        Download.SendToPhoneMemory(0x2A000000, Loader.Binary);
+                        Download.StartBootloader(0x2A000000);
+                        Result = true;
+                        LogFile.Log("Loader sent successfully");
+                    }
+                    catch (Exception ex)
+                    {
+                        LogFile.LogException(ex, LogType.FileOnly);
+                    }
+
+                    if (Result)
+                    {
+                        break;
+                    }
+
+                    Attempt++;
+                }
+                Serial.Close();
+
+                if (!Result)
+                {
+                    LogFile.Log("Loader failed");
+                }
+            }
+            else
+            {
+                LogFile.Log("Failed to communicate to Qualcomm Emergency Download mode");
+                throw new BadConnectionException();
+            }
+        }
+
+        internal static async Task LumiaV2RelockUEFI(PhoneNotifierViewModel Notifier, string FFUPath = null, bool DoResetFirst = true, SetWorkingStatus SetWorkingStatus = null, UpdateWorkingStatus UpdateWorkingStatus = null, ExitSuccess ExitSuccess = null, ExitFailure ExitFailure = null)
+
+
+=====[ ViewModels/LumiaUnlockBootloaderViewModel.cs lines 565-600 ]=====
+
+#if DUMPPARTITIONS
+                    try
+                    {
+                        File.WriteAllBytes(DumpFilePrefix + "03.bin", SBL1.Binary); // Original SBL1
+                    }
+                    catch (Exception Ex)
+                    {
+                        LogFile.LogException(Ex);
+                        throw new Exception("Error: Writing binary for logging failed.");
+                    }
+#endif
+
+                byte[] RootKeyHash = null;
+                if (Notifier.CurrentInterface == PhoneInterfaces.Qualcomm_Download)
+                {
+                    QualcommDownload Download = new((QualcommSerial)Notifier.CurrentModel);
+                    RootKeyHash = Download.GetRKH();
+                }
+                else if (Notifier.CurrentInterface != PhoneInterfaces.Qualcomm_Flash)
+                {
+                    RootKeyHash = ((LumiaFlashAppModel)Notifier.CurrentModel).ReadParam("RRKH");
+                }
+
+                if (Notifier.CurrentInterface != PhoneInterfaces.Qualcomm_Flash)
+                {
+                    if (RootKeyHash == null)
+                    {
+                        throw new Exception("Error: Root Key Hash could not be retrieved from the phone.");
+                    }
+
+                    // Make sure the RootKeyHash is not blank
+                    // If the RootKeyHash is blank, this is an engineering device, and it will accept any RKH
+                    // We expect the user to know what he is doing in such case and we will ignore checks
+                    if (!StructuralComparisons.StructuralEqualityComparer.Equals(RootKeyHash, new byte[RootKeyHash.Length]))
+                    {
+
+
+=====[ ViewModels/LumiaUnlockBootloaderViewModel.cs lines 680-710 ]=====
+                    }
+                    catch (Exception Ex)
+                    {
+                        LogFile.LogException(Ex);
+                        throw new Exception("Error: Writing binary for logging failed.");
+                    }
+#endif
+
+                byte[] UEFI = UEFIPartition.Binary;
+
+                List<QualcommPartition> PossibleLoaders = null;
+                if (!IsBootLoaderUnlocked || Notifier.CurrentInterface == PhoneInterfaces.Qualcomm_Download)
+                {
+                    try
+                    {
+                        PossibleLoaders = QualcommLoaders.GetPossibleLoadersForRootKeyHash(LoadersPath, RootKeyHash);
+                        if (PossibleLoaders.Count == 0)
+                        {
+                            throw new Exception("Error: No matching loaders found for RootKeyHash.");
+                        }
+                    }
+                    catch (Exception Ex)
+                    {
+                        LogFile.LogException(Ex);
+                        throw new Exception("Error: Unexpected error during scanning for loaders.");
+                    }
+                }
+
+                if (IsBootLoaderUnlocked)
+                // Flash phone in Flash app
+                {
+
+
+=====[ ViewModels/LumiaUnlockBootloaderViewModel.cs lines 770-830 ]=====
+                    QualcommSerial Serial = (QualcommSerial)Notifier.CurrentModel;
+                    Serial.EncodeCommands = false;
+
+                    QualcommFlasher Flasher = new(Serial);
+
+                    UInt64 TotalSectorCount = (UInt64)1 + 0x21 + 1 +
+                        (UInt64)(SBL2.Length / 0x200) +
+                        (UInt64)(SBL3.Length / 0x200) +
+                        (UInt64)(UEFI.Length / 0x200) +
+                        NewGPT.GetPartition("SBL1").SizeInSectors - 1 +
+                        NewGPT.GetPartition("TZ").SizeInSectors +
+                        NewGPT.GetPartition("RPM").SizeInSectors +
+                        NewGPT.GetPartition("WINSECAPP").SizeInSectors;
+
+                    SetWorkingStatus("Flashing original bootloader...", MaxProgressValue: 100, Status: WPinternalsStatus.Flashing);
+                    ProgressUpdater Progress = new(TotalSectorCount, (int ProgressPercentage, TimeSpan? TimeSpan) => UpdateWorkingStatus("Flashing original bootloader...", CurrentProgressValue: (ulong)ProgressPercentage, Status: WPinternalsStatus.Flashing));
+
+                    Flasher.Hello();
+                    Flasher.SetSecurityMode(0);
+                    Flasher.OpenPartition(0x21);
+
+                    LogFile.Log("Partition opened.");
+
+                    byte[] MBR = FFU.GetSectors(0, 1);
+
+                    LogFile.Log("Flash MBR at 0x" + ((UInt32)0).ToString("X8"));
+                    Flasher.Flash(0, MBR, Progress, 0, 0x200);
+
+                    LogFile.Log("Flash GPT at 0x" + ((UInt32)0x200).ToString("X8"));
+                    Flasher.Flash(0x200, GPT, Progress, 0, 0x41FF); // Bad bounds-check in the flash-loader prohibits to write the last byte.
+
+                    LogFile.Log("Flash SBL2 at 0x" + ((UInt32)NewGPT.GetPartition("SBL2").FirstSector * 0x200).ToString("X8"));
+                    Flasher.Flash((uint)NewGPT.GetPartition("SBL2").FirstSector * 0x200, SBL2, Progress);
+                    LogFile.Log("Flash SBL3 at 0x" + ((UInt32)NewGPT.GetPartition("SBL3").FirstSector * 0x200).ToString("X8"));
+                    Flasher.Flash((uint)NewGPT.GetPartition("SBL3").FirstSector * 0x200, SBL3, Progress);
+                    LogFile.Log("Flash UEFI at 0x" + ((UInt32)NewGPT.GetPartition("UEFI").FirstSector * 0x200).ToString("X8"));
+                    Flasher.Flash((uint)NewGPT.GetPartition("UEFI").FirstSector * 0x200, UEFI, Progress);
+
+                    // To minimize risk of brick also flash these partitions:
+                    LogFile.Log("Flash SBL1 at 0x" + ((UInt32)NewGPT.GetPartition("SBL1").FirstSector * 0x200).ToString("X8"));
+                    Flasher.Flash((uint)NewGPT.GetPartition("SBL1").FirstSector * 0x200, FFU.GetPartition("SBL1"), Progress, 0, ((UInt32)NewGPT.GetPartition("SBL1").SizeInSectors - 1) * 0x200);
+                    LogFile.Log("Flash TZ at 0x" + ((UInt32)NewGPT.GetPartition("TZ").FirstSector * 0x200).ToString("X8"));
+                    Flasher.Flash((uint)NewGPT.GetPartition("TZ").FirstSector * 0x200, FFU.GetPartition("TZ"), Progress);
+                    LogFile.Log("Flash RPM at 0x" + ((UInt32)NewGPT.GetPartition("RPM").FirstSector * 0x200).ToString("X8"));
+                    Flasher.Flash((uint)NewGPT.GetPartition("RPM").FirstSector * 0x200, FFU.GetPartition("RPM"), Progress);
+
+                    // Workaround for bad bounds-check in flash-loader
+                    UInt32 Length = (UInt32)FFU.GetPartition("WINSECAPP").Length;
+                    UInt32 Start = (UInt32)NewGPT.GetPartition("WINSECAPP").FirstSector * 0x200;
+                    if ((Start + Length) > 0x1E7FE00)
+                    {
+                        Length = 0x1E7FE00 - Start;
+                    }
+
+                    LogFile.Log("Flash WINSECAPP at 0x" + ((UInt32)NewGPT.GetPartition("WINSECAPP").FirstSector * 0x200).ToString("X8"));
+                    Flasher.Flash(Start, FFU.GetPartition("WINSECAPP"), Progress, 0, Length);
+
+                    Flasher.ClosePartition();
+
+                    LogFile.Log("Partition closed. Flashing ready. Rebooting.");
+
+
+
+=====[ ViewModels/LumiaV2UnlockBootViewModel.cs lines 765-800 ]=====
+                    UpdateWorkingStatus("Initializing flash...", null, null);
+
+                    await Notifier.WaitForArrival();
+                }
+                if (Notifier.CurrentInterface == PhoneInterfaces.Qualcomm_Download)
+                {
+                    bool FailedToStartProgrammer = false;
+                    if (ProgrammerPath != null)
+                    {
+                        QualcommSahara Sahara = new((QualcommSerial)Notifier.CurrentModel);
+                        QualcommFirehose Firehose = new((QualcommSerial)Notifier.CurrentModel);
+                        try
+                        {
+                            await Sahara.LoadProgrammer(ProgrammerPath);
+                            await Firehose.Reset();
+                            await Notifier.WaitForArrival();
+                        }
+                        catch (BadConnectionException)
+                        {
+                            FailedToStartProgrammer = true;
+                        }
+                        catch (Exception ex)
+                        {
+                            LogFile.Log("An unexpected error happened", LogType.FileAndConsole);
+                            LogFile.Log(ex.GetType().ToString(), LogType.FileAndConsole);
+                            LogFile.Log(ex.Message, LogType.FileAndConsole);
+                            LogFile.Log(ex.StackTrace, LogType.FileAndConsole);
+                            FailedToStartProgrammer = true;
+                        }
+                    }
+
+                    if (ProgrammerPath == null || FailedToStartProgrammer)
+                    {
+                        ((QualcommSerial)Notifier.CurrentModel).Close(); // Prevent "Resource in use";
+
+                        Timeout = false;

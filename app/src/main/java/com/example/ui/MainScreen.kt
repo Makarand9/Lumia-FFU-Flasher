@@ -98,6 +98,12 @@ import com.example.util.HexExchangeEntry
 fun MainScreen(
     viewModel: FlasherViewModel,
     onPickFfuFile: () -> Unit,
+    onPickEmergencyLoaderFiles: () -> Unit,
+    onPickEmergencyLoaderFolder: () -> Unit,
+    onPickEmergencyGptFile: () -> Unit,
+    onPickEmergencyFfuFile: () -> Unit,
+    onPickEmergencyProgrammerFile: () -> Unit,
+    onPickEmergencyPayloadFile: () -> Unit,
     onShareLogFile: () -> Unit
 ) {
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
@@ -196,6 +202,19 @@ fun MainScreen(
                             modifier = Modifier.testTag("nav_flash_tab")
                         )
                         NavigationBarItem(
+                            selected = selectedTab == FlasherTab.EMERGENCY,
+                            onClick = { viewModel.selectTab(FlasherTab.EMERGENCY) },
+                            icon = {
+                                Icon(
+                                    Icons.Default.Warning,
+                                    contentDescription = stringResource(R.string.nav_emergency),
+                                    tint = if (selectedTab == FlasherTab.EMERGENCY) TelemetryAmber else TextMuted
+                                )
+                            },
+                            label = { Text(stringResource(R.string.nav_emergency), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            modifier = Modifier.testTag("nav_emergency_tab")
+                        )
+                        NavigationBarItem(
                             selected = selectedTab == FlasherTab.ABOUT,
                             onClick = { viewModel.selectTab(FlasherTab.ABOUT) },
                             icon = { Icon(Icons.Default.Info, contentDescription = stringResource(R.string.nav_about)) },
@@ -236,6 +255,13 @@ fun MainScreen(
                             icon = { Icon(Icons.Default.PlayArrow, contentDescription = stringResource(R.string.nav_flash)) },
                             label = { Text(stringResource(R.string.nav_flash)) },
                             modifier = Modifier.testTag("nav_flash_rail")
+                        )
+                        NavigationRailItem(
+                            selected = selectedTab == FlasherTab.EMERGENCY,
+                            onClick = { viewModel.selectTab(FlasherTab.EMERGENCY) },
+                            icon = { Icon(Icons.Default.Warning, contentDescription = stringResource(R.string.nav_emergency)) },
+                            label = { Text(stringResource(R.string.nav_emergency)) },
+                            modifier = Modifier.testTag("nav_emergency_rail")
                         )
                         NavigationRailItem(
                             selected = selectedTab == FlasherTab.ABOUT,
@@ -289,6 +315,22 @@ fun MainScreen(
                             onConfirmTextChange = { viewModel.updateFlashConfirmText(it) },
                             telemetry = flashTelemetry,
                             onExecuteFlash = { viewModel.startFlashOperation() },
+                            onShareLogs = onShareLogFile
+                        )
+
+                        FlasherTab.EMERGENCY -> EmergencyScreen(
+                            emergencyHolder = viewModel.emergencyHolder,
+                            connectedDevices = connectedDevices,
+                            usbHexLog = usbHexLog,
+                            onScanUsb = { viewModel.scanUsbDevices() },
+                            onRequestPermission = { viewModel.requestUsbPermission(it) },
+                            onClearHexLog = { viewModel.clearHexLog() },
+                            onPickLoaderFiles = onPickEmergencyLoaderFiles,
+                            onPickLoaderFolder = onPickEmergencyLoaderFolder,
+                            onPickGptFile = onPickEmergencyGptFile,
+                            onPickEmergencyFfu = onPickEmergencyFfuFile,
+                            onPickProgrammerFile = onPickEmergencyProgrammerFile,
+                            onPickPayloadFile = onPickEmergencyPayloadFile,
                             onShareLogs = onShareLogFile
                         )
 
