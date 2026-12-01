@@ -74,6 +74,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.protocol.DryRunTicket
+import com.example.protocol.FfuFlasher
 import com.example.protocol.FfuProtocol
 import com.example.protocol.FlashAppType
 import com.example.protocol.HexConverter
@@ -329,6 +330,8 @@ fun MainScreen(
                             onSwitchRunningPhoneToFlash = { viewModel.switchRunningPhoneToFlashMode(it) },
                             onBootToNormalMode = { viewModel.bootToNormalMode(it) },
                             onSwitchToFlashApp = { viewModel.switchToFlashModeAndProbe() },
+                            onSimpleIoReboot = { viewModel.simpleIoReboot(it) },
+                            onSimpleIoMassStorage = { viewModel.simpleIoMassStorage(it) },
                             onClearHexLog = { viewModel.clearHexLog() }
                         )
 
@@ -407,12 +410,13 @@ private fun ConnectionBadge(
 ) {
     val lumia = connectedDevices.firstOrNull { it.detectedPhoneInterface != null }
     val badgeColor = when {
-        probeResult?.detectedAppType == FlashAppType.FlashApp -> TelemetryGreen
+        probeResult?.detectedAppType == FlashAppType.FlashApp || probeResult?.simpleIoInfo != null -> TelemetryGreen
         lumia != null -> LumiaCyan
         connectedDevices.isNotEmpty() -> TelemetryAmber
         else -> TextMuted
     }
     val badgeText = when {
+        probeResult?.simpleIoInfo != null -> "SimpleIO"
         probeResult?.detectedAppType != null -> "${probeResult.detectedAppType}"
         lumia != null -> "${lumia.vidHex}:${lumia.pidHex}"
         connectedDevices.isNotEmpty() -> "${connectedDevices.size} USB"
@@ -463,6 +467,8 @@ private fun ProbeScreen(
     onSwitchRunningPhoneToFlash: (UsbDeviceSummary) -> Unit,
     onBootToNormalMode: (UsbDeviceSummary) -> Unit,
     onSwitchToFlashApp: () -> Unit,
+    onSimpleIoReboot: (UsbDeviceSummary) -> Unit,
+    onSimpleIoMassStorage: (UsbDeviceSummary) -> Unit,
     onClearHexLog: () -> Unit
 ) {
     var pendingRebootDevice by remember { mutableStateOf<UsbDeviceSummary?>(null) }
@@ -624,7 +630,9 @@ private fun ProbeScreen(
                     onRequestPermission = { onRequestPermission(device) },
                     onRunProbe = { onRunProbe(device) },
                     onPromptSwitchRunningPhoneToFlash = { pendingRebootDevice = device },
-                    onPromptBootToNormal = { pendingBootToNormalDevice = device }
+                    onPromptBootToNormal = { pendingBootToNormalDevice = device },
+                    onSimpleIoReboot = { onSimpleIoReboot(device) },
+                    onSimpleIoMassStorage = { onSimpleIoMassStorage(device) }
                 )
             }
         }
@@ -635,7 +643,9 @@ private fun ProbeScreen(
                     probeResult = probeResult,
                     isProbing = isProbing,
                     onSwitchToFlashApp = onSwitchToFlashApp,
-                    onPromptBootToNormal = { pendingBootToNormalDevice = probeResult.usbDevice }
+                    onPromptBootToNormal = { pendingBootToNormalDevice = probeResult.usbDevice },
+                    onSimpleIoReboot = { onSimpleIoReboot(probeResult.usbDevice) },
+                    onSimpleIoMassStorage = { onSimpleIoMassStorage(probeResult.usbDevice) }
                 )
             }
         }
@@ -670,9 +680,13 @@ private fun UsbDeviceCard(
     onRequestPermission: () -> Unit,
     onRunProbe: () -> Unit,
     onPromptSwitchRunningPhoneToFlash: () -> Unit,
-    onPromptBootToNormal: () -> Unit
+    onPromptBootToNormal: () -> Unit,
+    onSimpleIoReboot: () -> Unit,
+    onSimpleIoMassStorage: () -> Unit
 ) {
     val isLumia = device.detectedPhoneInterface != null
+    val isSimpleIo062A = device.vendorId == FfuFlasher.VID_MICROSOFT &&
+        device.productId == FfuFlasher.PID_MICROSOFT_SIMPLE_IO
     Card(
         colors = CardDefaults.cardColors(containerColor = LumiaSurface),
         border = BorderStroke(1.dp, if (isLumia) LumiaCyan.copy(alpha = 0.6f) else LumiaBorder),
@@ -824,6 +838,34 @@ private fun UsbDeviceCard(
                     Text("Switch running phone to Flash mode")
                 }
 
+                if (isSimpleIo062A) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onSimpleIoReboot,
+                            enabled = !isProbing && device.hasPermission,
+                            border = BorderStroke(1.dp, LumiaCyan),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("simpleio_reboot_button")
+                        ) {
+                            Text("SimpleIO Reboot (0x0A)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = onSimpleIoMassStorage,
+                            enabled = !isProbing && device.hasPermission,
+                            border = BorderStroke(1.dp, TelemetryAmber),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("simpleio_mass_storage_button")
+                        ) {
+                            Text("SimpleIO Mass Storage (0x0B)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+
                 if (showBootToNormalButton) {
                     OutlinedButton(
                         onClick = onPromptBootToNormal,
@@ -845,8 +887,14 @@ private fun ProbeTelemetryCard(
     probeResult: ProbeResult,
     isProbing: Boolean,
     onSwitchToFlashApp: () -> Unit,
-    onPromptBootToNormal: () -> Unit
+    onPromptBootToNormal: () -> Unit,
+    onSimpleIoReboot: () -> Unit,
+    onSimpleIoMassStorage: () -> Unit
 ) {
+    val isSimpleIoDevice = probeResult.simpleIoInfo != null ||
+        (probeResult.usbDevice.vendorId == FfuFlasher.VID_MICROSOFT &&
+            probeResult.usbDevice.productId == FfuFlasher.PID_MICROSOFT_SIMPLE_IO)
+
     Card(
         colors = CardDefaults.cardColors(containerColor = LumiaSurfaceElevated),
         border = BorderStroke(1.dp, LumiaCyan.copy(alpha = 0.5f)),
@@ -861,7 +909,11 @@ private fun ProbeTelemetryCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "WPinternals Read-Only Identify Telemetry",
+                    text = if (isSimpleIoDevice) {
+                        "Microsoft UEFI SimpleIO Telemetry (0x045E:0x062A)"
+                    } else {
+                        "WPinternals Read-Only Identify Telemetry"
+                    },
                     style = MaterialTheme.typography.titleMedium,
                     color = LumiaCyan,
                     modifier = Modifier.weight(1f)
@@ -898,8 +950,52 @@ private fun ProbeTelemetryCard(
                 )
             }
 
-            TelemetryKeyValue("NOKI Hello Handshake", if (probeResult.uefiHelloSucceeded) "VERIFIED (NOKI)" else "NO RESPONSE")
-            TelemetryKeyValue("NOKV FlashAppType", probeResult.detectedAppType?.name ?: "N/A")
+            if (isSimpleIoDevice) {
+                val sio = probeResult.simpleIoInfo
+                TelemetryKeyValue(
+                    "SimpleIO SioId (0x01)",
+                    if (sio != null) "VERIFIED (CDC DTR=1)" else "NO RESPONSE"
+                )
+                if (sio != null) {
+                    HorizontalDivider(color = LumiaBorder, modifier = Modifier.padding(vertical = 4.dp))
+                    TelemetryKeyValue("DeviceFriendlyName", sio.deviceFriendlyName.ifBlank { "(empty)" })
+                    TelemetryKeyValue("curPosition (Int64 LE)", "${sio.curPosition} (0x${"%016X".format(sio.curPosition)})")
+                    TelemetryKeyValue(
+                        "protocolGuid",
+                        "${sio.protocolGuid} (fastFlash=${sio.fastFlash}, clientVersion=${sio.clientVersion})"
+                    )
+                    TelemetryKeyValue("DeviceUniqueID", sio.deviceUniqueId)
+                }
+                HorizontalDivider(color = LumiaBorder, modifier = Modifier.padding(vertical = 4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onSimpleIoReboot,
+                        enabled = !isProbing,
+                        border = BorderStroke(1.dp, LumiaCyan),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("telemetry_simpleio_reboot_button")
+                    ) {
+                        Text("SimpleIO Reboot (0x0A)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    OutlinedButton(
+                        onClick = onSimpleIoMassStorage,
+                        enabled = !isProbing,
+                        border = BorderStroke(1.dp, TelemetryAmber),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("telemetry_simpleio_mass_storage_button")
+                    ) {
+                        Text("SimpleIO Mass Storage (0x0B)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            } else {
+                TelemetryKeyValue("NOKI Hello Handshake", if (probeResult.uefiHelloSucceeded) "VERIFIED (NOKI)" else "NO RESPONSE")
+                TelemetryKeyValue("NOKV FlashAppType", probeResult.detectedAppType?.name ?: "N/A")
+            }
 
             probeResult.flashAppInfo?.let { info ->
                 val maskInt = info.secureFfuSupportedProtocolMask.toInt()
@@ -1302,12 +1398,23 @@ private fun DryRunSummaryCard(
             TelemetryKeyValue("Payload Size", "0x${"%X".format(ticket.ffuPayloadSize)} (${ticket.ffuPayloadSize} B)")
             TelemetryKeyValue("FFU ChunkSize", "0x${"%X".format(ticket.ffuChunkSize)} (${ticket.ffuChunkSize / 1024} KB)")
             TelemetryKeyValue(
-                "Selected Sync Protocol",
-                if (ticket.useProtocolSyncV2) "ProtocolSyncV2 (NOKXFS 0x0004 / Subblock 0x1B)" else "ProtocolSyncV1 (NOKXFS 0x0001 / Subblock 0x0C)"
+                "Selected Flash Protocol",
+                when {
+                    ticket.useSimpleIoProtocol -> "Microsoft UEFI SimpleIO (SioFlash 0x02 -> 16KB Framed -> SioReboot 0x0A)"
+                    ticket.useProtocolSyncV2 -> "ProtocolSyncV2 (NOKXFS 0x0004 / Subblock 0x1B)"
+                    else -> "ProtocolSyncV1 (NOKXFS 0x0001 / Subblock 0x0C)"
+                }
             )
-            TelemetryKeyValue("Streaming Transfer Size", "${ticket.transferSize} B (${ticket.transferSize / 1024} KB per bulk write)")
+            TelemetryKeyValue("Streaming Transfer Size", "${ticket.transferSize} B (${ticket.transferSize / 1024} KB per packet)")
             TelemetryKeyValue("FlashOptions Byte", "0x${"%02X".format(ticket.flashOptionsByte)} (BootloaderSecure=${ticket.phoneBootloaderSecure})")
-            TelemetryKeyValue("Total Planned USB Writes", "${ticket.totalPlannedWritesCount} (1 Header + ${ticket.totalPayloadChunks} Payload Chunks + 1 NOKR Reset)")
+            TelemetryKeyValue(
+                "Total Planned USB Writes",
+                if (ticket.useSimpleIoProtocol) {
+                    "${ticket.totalPlannedWritesCount} (1 SioFlash + ${ticket.totalPayloadChunks} Framed Packets + 1 EOF + 1 SioReboot)"
+                } else {
+                    "${ticket.totalPlannedWritesCount} (1 Header + ${ticket.totalPayloadChunks} Payload Chunks + 1 NOKR Reset)"
+                }
+            )
             TelemetryKeyValue("FFU GPT Partitions", "${ticket.gptPartitions.size} partitions parsed from Image")
         }
     }
@@ -1465,6 +1572,10 @@ private fun FlashScreen(
                     if (dryRunTicket != null) {
                         TelemetryKeyValue("Verified FFU File", dryRunTicket.ffuDisplayName)
                         TelemetryKeyValue("Target Platform ID", "${dryRunTicket.ffuPlatformId} -> ${dryRunTicket.phonePlatformId}")
+                        TelemetryKeyValue(
+                            "Flash Transport",
+                            if (dryRunTicket.useSimpleIoProtocol) "SimpleIO SioFlash (0x02) [0x045E:0x062A]" else "Nokia UEFI NOKXFS"
+                        )
                         TelemetryKeyValue("Transfer Chunk Size", "${dryRunTicket.transferSize / 1024} KB (${dryRunTicket.totalPlannedWritesCount} writes)")
                         TelemetryKeyValue("Phone Battery", dryRunTicket.phoneChargePercent?.let { "$it%" } ?: "Unknown")
                     }

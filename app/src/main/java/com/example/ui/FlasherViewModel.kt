@@ -283,6 +283,56 @@ class FlasherViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun simpleIoReboot(device: UsbDeviceSummary) {
+        if (_isProbing.value) return
+        val chosenInterfaceId = _selectedInterfaceByDevice.value[device.deviceName]
+        _isProbing.value = true
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    orchestrator.sendSimpleIoReboot(device, chosenInterfaceId = chosenInterfaceId)
+                }
+                AppLogger.log("SimpleIO Reboot (0x0A) command sent to ${device.vidHex}:${device.pidHex}.")
+            } catch (e: Exception) {
+                AppLogger.logException(e, "SimpleIO Reboot (0x0A) failed")
+                _latestProbeResult.value = ProbeResult(
+                    usbDevice = device,
+                    detectedAppType = null,
+                    uefiHelloSucceeded = false,
+                    simpleIoInfo = _latestProbeResult.value?.simpleIoInfo,
+                    errorMessage = "SimpleIO Reboot (0x0A) failed: ${e.message}"
+                )
+            } finally {
+                _isProbing.value = false
+            }
+        }
+    }
+
+    fun simpleIoMassStorage(device: UsbDeviceSummary) {
+        if (_isProbing.value) return
+        val chosenInterfaceId = _selectedInterfaceByDevice.value[device.deviceName]
+        _isProbing.value = true
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    orchestrator.sendSimpleIoMassStorage(device, chosenInterfaceId = chosenInterfaceId)
+                }
+                AppLogger.log("SimpleIO Mass Storage (0x0B) command sent to ${device.vidHex}:${device.pidHex}.")
+            } catch (e: Exception) {
+                AppLogger.logException(e, "SimpleIO Mass Storage (0x0B) failed")
+                _latestProbeResult.value = ProbeResult(
+                    usbDevice = device,
+                    detectedAppType = null,
+                    uefiHelloSucceeded = false,
+                    simpleIoInfo = _latestProbeResult.value?.simpleIoInfo,
+                    errorMessage = "SimpleIO Mass Storage (0x0B) failed: ${e.message}"
+                )
+            } finally {
+                _isProbing.value = false
+            }
+        }
+    }
+
     fun onFfuFilePicked(uri: Uri) {
         val context = getApplication<Application>().applicationContext
         try {

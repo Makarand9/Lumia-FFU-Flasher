@@ -91,6 +91,7 @@ data class ProbeResult(
     val securityStatus: UefiSecurityStatusResponse? = null,
     val flashVersion: FlashVersion? = null,
     val deviceTargetingInfo: DeviceTargetingInfo? = null,
+    val simpleIoInfo: SimpleIoInfo? = null,
     val errorMessage: String? = null
 )
 
@@ -141,7 +142,8 @@ data class DryRunTicket(
     val plannedWritesPreview: List<PlannedFlashWrite>,
     val totalPlannedWritesCount: Int,
     val timestampMs: Long = System.currentTimeMillis(),
-    val ffuPlatformIds: List<String> = if (ffuPlatformId.isNotBlank()) listOf(ffuPlatformId) else emptyList()
+    val ffuPlatformIds: List<String> = if (ffuPlatformId.isNotBlank()) listOf(ffuPlatformId) else emptyList(),
+    val useSimpleIoProtocol: Boolean = false
 ) {
     val isReadyToFlash: Boolean
         get() = isPlatformMatched && isProtocolSupported && mismatchOrBlockerReason == null
@@ -226,6 +228,36 @@ class LumiaFlashOrchestrator(
                 uefiHelloSucceeded = false,
                 errorMessage = "Failed to open USB Bulk IN/OUT endpoints on ${deviceSummary.deviceName}: ${e.message}"
             )
+        }
+
+        // CRITICAL: Never send NOKI (4E4F4B49) to Microsoft UEFI SimpleIO (0x045E:0x062A).
+        // Use SimpleIO SioId (0x01) directly after CDC SET_CONTROL_LINE_STATE (0x21, 0x22, val=1).
+        val isSimpleIo = (deviceSummary.vendorId == FfuFlasher.VID_MICROSOFT &&
+            deviceSummary.productId == FfuFlasher.PID_MICROSOFT_SIMPLE_IO) ||
+            deviceSummary.detectedPhoneInterface == PhoneInterfaces.SimpleIO
+
+        if (isSimpleIo) {
+            return connection.use { conn ->
+                try {
+                    AppLogger.log("Detected SimpleIO (0x045E:0x062A) — running SioId (0x01) query (skipping NOKI/NOKV)")
+                    val sioModel = SimpleIoModel(AndroidSimpleIoTransport(conn))
+                    val sioInfo = sioModel.readId(timeoutMs = 3000)
+                    ProbeResult(
+                        usbDevice = deviceSummary,
+                        detectedAppType = null,
+                        uefiHelloSucceeded = false,
+                        simpleIoInfo = sioInfo
+                    )
+                } catch (e: Exception) {
+                    AppLogger.logException(e, "SimpleIO SioId (0x01) PROBE error")
+                    ProbeResult(
+                        usbDevice = deviceSummary,
+                        detectedAppType = null,
+                        uefiHelloSucceeded = false,
+                        errorMessage = "SimpleIO SioId (0x01) failed: ${e.message}"
+                    )
+                }
+            }
         }
 
         return connection.use { conn ->
@@ -331,6 +363,45 @@ class LumiaFlashOrchestrator(
                     errorMessage = "PROBE error: ${e.message}"
                 )
             }
+        }
+    }
+
+    /**
+     * Sends Microsoft UEFI SimpleIO `SioReboot (0x0A)` to a connected `0x045E:0x062A` device.
+     */
+    suspend fun sendSimpleIoReboot(
+        deviceSummary: UsbDeviceSummary,
+        chosenInterfaceId: Int? = null
+    ) {
+        if (!deviceSummary.hasPermission) {
+            val granted = usbTransport.requestPermission(deviceSummary.deviceName)
+            if (!granted) {
+                throw WPinternalsException("USB permission was not granted for ${deviceSummary.deviceName}.")
+            }
+        }
+        val conn = usbTransport.openConnection(deviceSummary.deviceName, interfaceId = chosenInterfaceId)
+        conn.use { activeConn ->
+            SimpleIoModel(AndroidSimpleIoTransport(activeConn)).reboot()
+        }
+    }
+
+    /**
+     * Sends Microsoft UEFI SimpleIO `SioMassStorage (0x0B)` to switch a connected `0x045E:0x062A`
+     * device into USB Mass Storage mode.
+     */
+    suspend fun sendSimpleIoMassStorage(
+        deviceSummary: UsbDeviceSummary,
+        chosenInterfaceId: Int? = null
+    ) {
+        if (!deviceSummary.hasPermission) {
+            val granted = usbTransport.requestPermission(deviceSummary.deviceName)
+            if (!granted) {
+                throw WPinternalsException("USB permission was not granted for ${deviceSummary.deviceName}.")
+            }
+        }
+        val conn = usbTransport.openConnection(deviceSummary.deviceName, interfaceId = chosenInterfaceId)
+        conn.use { activeConn ->
+            SimpleIoModel(AndroidSimpleIoTransport(activeConn)).switchToMassStorage()
         }
     }
 
@@ -637,41 +708,48 @@ class LumiaFlashOrchestrator(
         // 2. Inspect phone state from the latest PROBE (no USB writes are performed during DRY RUN)
         val flashInfo = latestProbeResult?.flashAppInfo
         val phoneInfo = latestProbeResult?.phoneInfoAppInfo
+        val simpleIoInfo = latestProbeResult?.simpleIoInfo
         val usbDevice = latestProbeResult?.usbDevice
+        val isSimpleIoMode = simpleIoInfo != null
 
         val phonePlatformId = flashInfo?.platformId
+            ?: simpleIoInfo?.deviceFriendlyName?.takeIf { it.isNotBlank() }
             ?: phoneInfo?.type
-            ?: "UNKNOWN (Run PROBE in FlashApp mode)"
+            ?: "UNKNOWN (Run PROBE in FlashApp or SimpleIO mode)"
 
         val phoneRkhHex = flashInfo?.rkh?.let { HexConverter.convertHexToString(it, "") }
+            ?: simpleIoInfo?.deviceUniqueId
             ?: "UNKNOWN"
 
         val phoneChargePercent = flashInfo?.chargeLevelPercent?.toInt()
         val isBootloaderSecure = flashInfo?.isBootloaderSecure ?: true
 
         // Port of LumiaFlashRomViewModel.FlashFFUTask lines 74-76:
-        // FlashOptions Options = 0;
-        // if (!((LumiaFlashAppPhoneInfo)Phone.Info).IsBootloaderSecure)
-        //     Options = FlashOptions.SkipSignatureCheck;
         val optionsByte: Byte = if (!isBootloaderSecure) {
             FlashOptions.SkipSignatureCheck
         } else {
             0.toByte()
         }
 
-        // Port of LumiaFlashAppModel.FlashFFU lines 651-670:
+        // Port of LumiaFlashAppModel.FlashFFU lines 651-670 (or SimpleIO 0x02 SioFlash streaming):
         val supportedMaskInt = flashInfo?.secureFfuSupportedProtocolMask?.toInt()
             ?: (FfuProtocol.ProtocolSyncV1.mask or FfuProtocol.ProtocolSyncV2.mask)
-        val isProtocolSupported =
-            (supportedMaskInt and (FfuProtocol.ProtocolSyncV1.mask or FfuProtocol.ProtocolSyncV2.mask)) != 0
-        val useProtocolSyncV2 = (supportedMaskInt and FfuProtocol.ProtocolSyncV2.mask) != 0
-
-        // Transfer size from source (WriteBufferSize for v2, ChunkSize for v1, 256 KB fallback)
-        val transferSize = if (!useProtocolSyncV2) {
-            if (ffu.chunkSize > 0) ffu.chunkSize else 0x40000
+        val isProtocolSupported = if (isSimpleIoMode) {
+            true
         } else {
-            val phoneWriteBuf = flashInfo?.writeBufferSize?.toInt() ?: 0
-            if (phoneWriteBuf > 0) phoneWriteBuf else 0x40000 // 256 KB fallback
+            (supportedMaskInt and (FfuProtocol.ProtocolSyncV1.mask or FfuProtocol.ProtocolSyncV2.mask)) != 0
+        }
+        val useProtocolSyncV2 = !isSimpleIoMode && (supportedMaskInt and FfuProtocol.ProtocolSyncV2.mask) != 0
+
+        // Transfer size: SimpleIO uses <= 16 KB framed packets (4B LE length + <= 16,380B FFU data);
+        // Nokia FlashApp uses WriteBufferSize for v2, ChunkSize for v1, or 256 KB fallback.
+        val transferSize = when {
+            isSimpleIoMode -> SimpleIoModel.MAX_PACKET_PAYLOAD_BYTES
+            !useProtocolSyncV2 -> if (ffu.chunkSize > 0) ffu.chunkSize else 0x40000
+            else -> {
+                val phoneWriteBuf = flashInfo?.writeBufferSize?.toInt() ?: 0
+                if (phoneWriteBuf > 0) phoneWriteBuf else 0x40000 // 256 KB fallback
+            }
         }
 
         // Platform ID compatibility check against ALL Platform IDs declared in the FFU StoreHeader
@@ -680,17 +758,18 @@ class LumiaFlashOrchestrator(
         }
         val ffuPlatformClean = ffuPlatformIdsClean.joinToString(", ")
         val phonePlatformClean = phonePlatformId.trim()
+        val reportedPhoneIdForCheck = flashInfo?.platformId ?: simpleIoInfo?.deviceFriendlyName
         val platformCheck = FfuFlasher.verifyPlatformIdCompatibility(
             ffuPlatformIds = ffuPlatformIdsClean,
-            phonePlatformId = flashInfo?.platformId
+            phonePlatformId = reportedPhoneIdForCheck
         )
-        val isPlatformMatched = flashInfo != null && platformCheck.isMatched
+        val isPlatformMatched = (flashInfo != null || simpleIoInfo != null) && platformCheck.isMatched
 
         val hasBatteryWarning = phoneChargePercent != null && phoneChargePercent in 0..49
 
         val blockerReason = when {
             usbDevice == null -> "No Lumia device has been probed yet. Run PROBE first."
-            flashInfo == null -> "Phone was probed in ${latestProbeResult.detectedAppType ?: "non-FlashApp"} mode. Switch or reconnect in FlashApp mode and run PROBE to verify Platform ID."
+            flashInfo == null && simpleIoInfo == null -> "Phone was probed in ${latestProbeResult.detectedAppType ?: "non-FlashApp"} mode. Switch or reconnect in FlashApp or SimpleIO mode and run PROBE to verify Platform ID."
             !isProtocolSupported -> "Sync protocol v1 or v2 is not supported by phone (mask=0x${"%04X".format(supportedMaskInt)})."
             !isPlatformMatched -> platformCheck.errorMessage
                 ?: "PLATFORM ID MISMATCH! FFU targets '$ffuPlatformClean' but phone reported '$phonePlatformClean'."
@@ -698,110 +777,191 @@ class LumiaFlashOrchestrator(
         }
 
         // 3. Build the exact sequence of USB write packets that FLASH would send
-        val combinedHeaderBytes = ByteArray(headerSizeInt)
-        val headerPacket = LumiaFlashAppModel.buildFfuHeaderV1Packet(combinedHeaderBytes, optionsByte)
-        val headerPrefixHex = HexConverter.convertHexToString(headerPacket, " ", maxBytes = 32)
-
         val plannedWrites = mutableListOf<PlannedFlashWrite>()
-        // Write #0: SendFfuHeaderV1
-        plannedWrites.add(
-            PlannedFlashWrite(
-                index = 0,
-                commandName = "NOKXFS SendFfuHeaderV1 (0x0001 / Subblock 0x0B)",
-                cSharpMethod = "LumiaFlashAppModel.SendFfuHeaderV1",
-                ffuFileOffset = 0L,
-                payloadBytes = headerSizeInt,
-                totalUsbPacketBytes = headerPacket.size,
-                packetHeaderHex = headerPrefixHex,
-                progressByte = 0
-            )
-        )
+        val totalPayloadChunks: Int
+        val totalPlannedWritesCount: Int
 
-        val totalPayloadChunks = ((payloadSizeLong + transferSize - 1) / transferSize).toInt()
-
-        var position = headerSizeInt.toLong()
-        var writeIdx = 1
-        while (position < totalSizeLong) {
-            val chunkBytesCount = min(transferSize.toLong(), totalSizeLong - position).toInt()
-            val progressPct = (((position + chunkBytesCount).toDouble() * 100.0) / totalSizeLong.toDouble()).toInt().coerceIn(0, 100)
-
-            // Record full details for the first 40 writes, periodic milestones, and the final 10 writes
-            // so the UI and log file show the complete write plan without exhausting heap on a 12,000-chunk 3GB FFU.
-            val shouldRecordInPreview = writeIdx <= 40 ||
-                writeIdx % 250 == 0 ||
-                (position + chunkBytesCount) >= totalSizeLong - (transferSize * 10L)
-
-            if (shouldRecordInPreview) {
-                val packetHeaderBytes = if (!useProtocolSyncV2) {
-                    // Build 28-byte NOKXFS v1 header with true length
-                    val hdr = ByteArray(0x1C)
-                    System.arraycopy("NOKXFS".toByteArray(Charsets.US_ASCII), 0, hdr, 0x00, 6)
-                    System.arraycopy(BigEndian.getBytes(FfuProtocol.ProtocolSyncV1.mask, 2), 0, hdr, 0x06, 2)
-                    hdr[0x08] = progressPct.toByte()
-                    hdr[0x0B] = 1
-                    System.arraycopy(BigEndian.getBytes(0x0000000C, 4), 0, hdr, 0x0C, 4)
-                    System.arraycopy(BigEndian.getBytes(chunkBytesCount + 8, 4), 0, hdr, 0x10, 4)
-                    System.arraycopy(BigEndian.getBytes(chunkBytesCount, 4), 0, hdr, 0x14, 4)
-                    hdr[0x18] = 0
-                    hdr
-                } else {
-                    // Build 32-byte NOKXFS v2 header with true length
-                    val hdr = ByteArray(0x20)
-                    System.arraycopy("NOKXFS".toByteArray(Charsets.US_ASCII), 0, hdr, 0x00, 6)
-                    System.arraycopy(BigEndian.getBytes(FfuProtocol.ProtocolSyncV2.mask, 2), 0, hdr, 0x06, 2)
-                    hdr[0x08] = progressPct.toByte()
-                    hdr[0x0B] = 1
-                    System.arraycopy(BigEndian.getBytes(0x0000001B, 4), 0, hdr, 0x0C, 4)
-                    System.arraycopy(BigEndian.getBytes(chunkBytesCount + 0x0C, 4), 0, hdr, 0x10, 4)
-                    System.arraycopy(BigEndian.getBytes(chunkBytesCount, 4), 0, hdr, 0x14, 4)
-                    hdr[0x18] = 0
-                    hdr
-                }
-
-                plannedWrites.add(
-                    PlannedFlashWrite(
-                        index = writeIdx,
-                        commandName = if (!useProtocolSyncV2) {
-                            "NOKXFS SendFfuPayloadV1 (0x0001 / Subblock 0x0C)"
-                        } else {
-                            "NOKXFS SendFfuPayloadV2 (0x0004 / Subblock 0x1B)"
-                        },
-                        cSharpMethod = if (!useProtocolSyncV2) {
-                            "LumiaFlashAppModel.SendFfuPayloadV1"
-                        } else {
-                            "LumiaFlashAppModel.SendFfuPayloadV2"
-                        },
-                        ffuFileOffset = position,
-                        payloadBytes = chunkBytesCount,
-                        totalUsbPacketBytes = packetHeaderBytes.size + chunkBytesCount,
-                        packetHeaderHex = HexConverter.convertHexToString(packetHeaderBytes, " "),
-                        progressByte = progressPct
-                    )
+        if (isSimpleIoMode) {
+            // SimpleIO SioFlash (0x02) write plan:
+            // Write #0: 1-byte [0x02] (SioFlash)
+            plannedWrites.add(
+                PlannedFlashWrite(
+                    index = 0,
+                    commandName = "SimpleIO SioFlash (0x02)",
+                    cSharpMethod = "SimpleIOModel.FlashFFU",
+                    ffuFileOffset = 0L,
+                    payloadBytes = 0,
+                    totalUsbPacketBytes = 1,
+                    packetHeaderHex = "02",
+                    progressByte = 0
                 )
+            )
+
+            totalPayloadChunks = ((totalSizeLong + transferSize - 1) / transferSize).toInt()
+            var position = 0L
+            var writeIdx = 1
+            while (position < totalSizeLong) {
+                val chunkBytesCount = min(transferSize.toLong(), totalSizeLong - position).toInt()
+                val progressPct = (((position + chunkBytesCount).toDouble() * 100.0) / totalSizeLong.toDouble()).toInt().coerceIn(0, 100)
+                val shouldRecordInPreview = writeIdx <= 40 ||
+                    writeIdx % 1000 == 0 ||
+                    (position + chunkBytesCount) >= totalSizeLong - (transferSize * 10L)
+
+                if (shouldRecordInPreview) {
+                    val lenHdr = ByteArray(4)
+                    SimpleIoModel.writeUInt32LE(lenHdr, 0, chunkBytesCount)
+                    plannedWrites.add(
+                        PlannedFlashWrite(
+                            index = writeIdx,
+                            commandName = "SimpleIO Framed FFU Packet (u32LE len + data -> SioAck 0x03)",
+                            cSharpMethod = "SimpleIOModel.FlashFFU",
+                            ffuFileOffset = position,
+                            payloadBytes = chunkBytesCount,
+                            totalUsbPacketBytes = 4 + chunkBytesCount,
+                            packetHeaderHex = HexConverter.convertHexToString(lenHdr, " "),
+                            progressByte = progressPct
+                        )
+                    )
+                }
+                position += chunkBytesCount
+                writeIdx++
             }
 
-            position += chunkBytesCount
+            // EOF 4-byte LE 0 marker
+            plannedWrites.add(
+                PlannedFlashWrite(
+                    index = writeIdx,
+                    commandName = "SimpleIO End-Of-Stream Marker (u32LE 0 -> SioAck 0x03)",
+                    cSharpMethod = "SimpleIOModel.FlashFFU",
+                    ffuFileOffset = totalSizeLong,
+                    payloadBytes = 0,
+                    totalUsbPacketBytes = 4,
+                    packetHeaderHex = "00 00 00 00",
+                    progressByte = 100
+                )
+            )
             writeIdx++
+
+            // Final SioReboot (0x0A)
+            plannedWrites.add(
+                PlannedFlashWrite(
+                    index = writeIdx,
+                    commandName = "SimpleIO SioReboot (0x0A)",
+                    cSharpMethod = "SimpleIOModel.Reboot",
+                    ffuFileOffset = totalSizeLong,
+                    payloadBytes = 0,
+                    totalUsbPacketBytes = 1,
+                    packetHeaderHex = "0A",
+                    progressByte = 100
+                )
+            )
+            totalPlannedWritesCount = writeIdx + 1
+        } else {
+            val combinedHeaderBytes = ByteArray(headerSizeInt)
+            val headerPacket = LumiaFlashAppModel.buildFfuHeaderV1Packet(combinedHeaderBytes, optionsByte)
+            val headerPrefixHex = HexConverter.convertHexToString(headerPacket, " ", maxBytes = 32)
+
+            // Write #0: SendFfuHeaderV1
+            plannedWrites.add(
+                PlannedFlashWrite(
+                    index = 0,
+                    commandName = "NOKXFS SendFfuHeaderV1 (0x0001 / Subblock 0x0B)",
+                    cSharpMethod = "LumiaFlashAppModel.SendFfuHeaderV1",
+                    ffuFileOffset = 0L,
+                    payloadBytes = headerSizeInt,
+                    totalUsbPacketBytes = headerPacket.size,
+                    packetHeaderHex = headerPrefixHex,
+                    progressByte = 0
+                )
+            )
+
+            totalPayloadChunks = ((payloadSizeLong + transferSize - 1) / transferSize).toInt()
+
+            var position = headerSizeInt.toLong()
+            var writeIdx = 1
+            while (position < totalSizeLong) {
+                val chunkBytesCount = min(transferSize.toLong(), totalSizeLong - position).toInt()
+                val progressPct = (((position + chunkBytesCount).toDouble() * 100.0) / totalSizeLong.toDouble()).toInt().coerceIn(0, 100)
+
+                val shouldRecordInPreview = writeIdx <= 40 ||
+                    writeIdx % 250 == 0 ||
+                    (position + chunkBytesCount) >= totalSizeLong - (transferSize * 10L)
+
+                if (shouldRecordInPreview) {
+                    val packetHeaderBytes = if (!useProtocolSyncV2) {
+                        val hdr = ByteArray(0x1C)
+                        System.arraycopy("NOKXFS".toByteArray(Charsets.US_ASCII), 0, hdr, 0x00, 6)
+                        System.arraycopy(BigEndian.getBytes(FfuProtocol.ProtocolSyncV1.mask, 2), 0, hdr, 0x06, 2)
+                        hdr[0x08] = progressPct.toByte()
+                        hdr[0x0B] = 1
+                        System.arraycopy(BigEndian.getBytes(0x0000000C, 4), 0, hdr, 0x0C, 4)
+                        System.arraycopy(BigEndian.getBytes(chunkBytesCount + 8, 4), 0, hdr, 0x10, 4)
+                        System.arraycopy(BigEndian.getBytes(chunkBytesCount, 4), 0, hdr, 0x14, 4)
+                        hdr[0x18] = 0
+                        hdr
+                    } else {
+                        val hdr = ByteArray(0x20)
+                        System.arraycopy("NOKXFS".toByteArray(Charsets.US_ASCII), 0, hdr, 0x00, 6)
+                        System.arraycopy(BigEndian.getBytes(FfuProtocol.ProtocolSyncV2.mask, 2), 0, hdr, 0x06, 2)
+                        hdr[0x08] = progressPct.toByte()
+                        hdr[0x0B] = 1
+                        System.arraycopy(BigEndian.getBytes(0x0000001B, 4), 0, hdr, 0x0C, 4)
+                        System.arraycopy(BigEndian.getBytes(chunkBytesCount + 0x0C, 4), 0, hdr, 0x10, 4)
+                        System.arraycopy(BigEndian.getBytes(chunkBytesCount, 4), 0, hdr, 0x14, 4)
+                        hdr[0x18] = 0
+                        hdr
+                    }
+
+                    plannedWrites.add(
+                        PlannedFlashWrite(
+                            index = writeIdx,
+                            commandName = if (!useProtocolSyncV2) {
+                                "NOKXFS SendFfuPayloadV1 (0x0001 / Subblock 0x0C)"
+                            } else {
+                                "NOKXFS SendFfuPayloadV2 (0x0004 / Subblock 0x1B)"
+                            },
+                            cSharpMethod = if (!useProtocolSyncV2) {
+                                "LumiaFlashAppModel.SendFfuPayloadV1"
+                            } else {
+                                "LumiaFlashAppModel.SendFfuPayloadV2"
+                            },
+                            ffuFileOffset = position,
+                            payloadBytes = chunkBytesCount,
+                            totalUsbPacketBytes = packetHeaderBytes.size + chunkBytesCount,
+                            packetHeaderHex = HexConverter.convertHexToString(packetHeaderBytes, " "),
+                            progressByte = progressPct
+                        )
+                    )
+                }
+
+                position += chunkBytesCount
+                writeIdx++
+            }
+
+            // Final Write: ResetPhone (NOKR)
+            plannedWrites.add(
+                PlannedFlashWrite(
+                    index = writeIdx,
+                    commandName = "NOKR ResetPhone",
+                    cSharpMethod = "LumiaFlashAppModel.ResetPhone",
+                    ffuFileOffset = totalSizeLong,
+                    payloadBytes = 0,
+                    totalUsbPacketBytes = 4,
+                    packetHeaderHex = "4E 4F 4B 52",
+                    progressByte = 100
+                )
+            )
+            totalPlannedWritesCount = writeIdx + 1
         }
 
-        // Final Write: ResetPhone (NOKR)
-        plannedWrites.add(
-            PlannedFlashWrite(
-                index = writeIdx,
-                commandName = "NOKR ResetPhone",
-                cSharpMethod = "LumiaFlashAppModel.ResetPhone",
-                ffuFileOffset = totalSizeLong,
-                payloadBytes = 0,
-                totalUsbPacketBytes = 4,
-                packetHeaderHex = "4E 4F 4B 52",
-                progressByte = 100
-            )
-        )
-
+        val protoSummary = when {
+            isSimpleIoMode -> "SimpleIO SioFlash (0x02)"
+            useProtocolSyncV2 -> "SyncV2 (0x0004/0x1B)"
+            else -> "SyncV1 (0x0001/0x0C)"
+        }
         AppLogger.log(
-            "DRY RUN complete (0 bytes sent to phone): TotalWrites=${writeIdx + 1}, " +
-                "Protocol=${if (useProtocolSyncV2) "SyncV2 (0x0004/0x1B)" else "SyncV1 (0x0001/0x0C)"}, " +
-                "TransferSize=$transferSize bytes, ReadyToFlash=${blockerReason == null}"
+            "DRY RUN complete (0 bytes sent to phone): TotalWrites=$totalPlannedWritesCount, " +
+                "Protocol=$protoSummary, TransferSize=$transferSize bytes, ReadyToFlash=${blockerReason == null}"
         )
 
         return DryRunTicket(
@@ -831,8 +991,9 @@ class LumiaFlashOrchestrator(
             hasBatteryWarning = hasBatteryWarning,
             mismatchOrBlockerReason = blockerReason,
             plannedWritesPreview = plannedWrites,
-            totalPlannedWritesCount = writeIdx + 1,
-            ffuPlatformIds = ffuPlatformIdsClean
+            totalPlannedWritesCount = totalPlannedWritesCount,
+            ffuPlatformIds = ffuPlatformIdsClean,
+            useSimpleIoProtocol = isSimpleIoMode
         )
     }
 
@@ -853,6 +1014,7 @@ class LumiaFlashOrchestrator(
         var currentOffset = 0L
         var chunksSent = 0
         var activeFlashModel: LumiaFlashAppModel? = null
+        var activeSimpleIoModel: SimpleIoModel? = null
 
         if (!ticket.isReadyToFlash) {
             return FlashExecutionResult(
@@ -870,6 +1032,84 @@ class LumiaFlashOrchestrator(
         var pfd: ParcelFileDescriptor? = null
 
         return try {
+            if (ticket.useSimpleIoProtocol) {
+                onProgress("Verifying Microsoft UEFI SimpleIO (0x045E:0x062A)...", 0, 0L, ticket.ffuTotalSize, 0.0, null, 0)
+                val targetDevice = usbTransport.refreshDevices().firstOrNull {
+                    it.deviceName == ticket.phoneUsbDeviceName ||
+                        (it.vendorId == FfuFlasher.VID_MICROSOFT && it.productId == FfuFlasher.PID_MICROSOFT_SIMPLE_IO)
+                } ?: throw WPinternalsException("SimpleIO device (0x045E:0x062A) is no longer connected.")
+
+                if (!targetDevice.hasPermission) {
+                    val granted = usbTransport.requestPermission(targetDevice.deviceName)
+                    if (!granted) {
+                        throw WPinternalsException("USB permission was not granted for ${targetDevice.deviceName}.")
+                    }
+                }
+
+                val sioConn = usbTransport.openConnection(targetDevice.deviceName)
+                sioConn.use { conn ->
+                    val sioModel = SimpleIoModel(AndroidSimpleIoTransport(conn))
+                    activeSimpleIoModel = sioModel
+
+                    // MANDATORY PRE-FLASH SAFETY CHECK: Re-verify live DeviceFriendlyName via SioId (0x01)
+                    val liveId = sioModel.readId(timeoutMs = 3000)
+                    val liveCheck = FfuFlasher.verifyPlatformIdCompatibility(
+                        ffuPlatformIds = ticket.ffuPlatformIds,
+                        phonePlatformId = liveId.deviceFriendlyName
+                    )
+                    if (!liveCheck.isMatched) {
+                        throw WPinternalsException(
+                            liveCheck.errorMessage
+                                ?: "Aborting SimpleIO Flash: Live DeviceFriendlyName '${liveId.deviceFriendlyName}' does not match FFU Platform ID '${ticket.ffuPlatformId}'."
+                        )
+                    }
+
+                    pfd = context.contentResolver.openFileDescriptor(ffuUri, "r")
+                        ?: throw WPinternalsException("Unable to open FFU file descriptor for SimpleIO streaming.")
+
+                    FileInputStream(pfd!!.fileDescriptor).channel.use { channel ->
+                        channel.position(0L)
+                        val progressUpdater = ProgressUpdater(ticket.ffuTotalSize) { pct, etaSec, speedMbps ->
+                            onProgress(
+                                "SimpleIO SioFlash (0x02): ${ticket.ffuDisplayName}...",
+                                pct,
+                                currentOffset,
+                                ticket.ffuTotalSize,
+                                speedMbps,
+                                etaSec,
+                                retriesUsed
+                            )
+                        }
+
+                        val stats = sioModel.flashFfuStream(
+                            totalSizeBytes = ticket.ffuTotalSize,
+                            readNextChunk = { dest, maxLen ->
+                                var totalRead = 0
+                                val bb = ByteBuffer.wrap(dest, 0, maxLen)
+                                while (totalRead < maxLen) {
+                                    val r = channel.read(bb)
+                                    if (r < 0) break
+                                    totalRead += r
+                                }
+                                totalRead
+                            },
+                            isCancelled = isCancelled,
+                            onLog = { msg -> AppLogger.log(msg) },
+                            onProgress = { bytesSent, packetsSent, nackRetries ->
+                                currentOffset = bytesSent
+                                chunksSent = packetsSent
+                                retriesUsed = nackRetries
+                                progressUpdater.setProgress(bytesSent)
+                            },
+                            rebootAfterSuccess = true
+                        )
+                        currentOffset = stats.bytesSent
+                        chunksSent = stats.packetsSent
+                        retriesUsed = stats.retriesUsed
+                        onProgress("SimpleIO SioReboot (0x0A) sent", 100, currentOffset, ticket.ffuTotalSize, 0.0, 0L, retriesUsed)
+                    }
+                }
+            } else {
             onProgress("Verifying Lumia FlashApp mode...", 0, 0L, ticket.ffuTotalSize, 0.0, null, 0)
             val (usbConn, flashInfo) = ensureFlashAppMode { status ->
                 onProgress(status, 0, 0L, ticket.ffuTotalSize, 0.0, null, retriesUsed)
@@ -984,6 +1224,7 @@ class LumiaFlashOrchestrator(
                     flashModel.resetPhone()
                 }
             }
+            }
 
             val elapsedMs = (SystemClock.elapsedRealtime() - startTimeMs).coerceAtLeast(1L)
             val avgSpeedMbps = (currentOffset.toDouble() / (1024.0 * 1024.0)) / (elapsedMs.toDouble() / 1000.0)
@@ -1005,9 +1246,11 @@ class LumiaFlashOrchestrator(
             val wpEx = e as? WPinternalsException
             val lastCmd = wpEx?.lastCommandHex
                 ?: activeFlashModel?.lastCommandBytes?.let { HexConverter.convertHexToString(it, " ", maxBytes = 48) }
+                ?: activeSimpleIoModel?.lastCommandBytes?.let { HexConverter.convertHexToString(it, " ", maxBytes = 48) }
                 ?: "N/A"
             val lastResp = wpEx?.lastResponseHex
                 ?: activeFlashModel?.lastResponseBytes?.let { HexConverter.convertHexToString(it, " ", maxBytes = 48) }
+                ?: activeSimpleIoModel?.lastResponseBytes?.let { HexConverter.convertHexToString(it, " ", maxBytes = 48) }
                 ?: "N/A"
             val failedOffset = wpEx?.lastOffsetBytes ?: currentOffset
 

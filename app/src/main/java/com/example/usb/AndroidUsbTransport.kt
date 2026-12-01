@@ -1018,13 +1018,46 @@ class AndroidUsbTransport(context: Context) {
             )
         }
 
-        // Unconditionally send USB SET_INTERFACE (even when alt=0) to reset data toggles and wake
-        // Qualcomm/Lumia UEFI endpoints (critical for 0x045E:0x062A SimpleIO & 0x0421:0x066E).
-        val setIfOk = try {
-            conn.setInterface(targetInterface)
-        } catch (e: Exception) {
-            AppLogger.log("Warning: setInterface(#${targetInterface.id} alt=${targetInterface.alternateSetting}) failed: ${e.message}")
-            false
+        val isSimpleIo062A = dev.vendorId == 0x045E && dev.productId == 0x062A
+        var setIfOk = false
+        var simpleIoDtrRes: Int? = null
+
+        if (isSimpleIo062A) {
+            // REQUIRED SIMPLEIO WAKE-UP CONTROL TRANSFER (fixes bulkTransfer -1 on 0x045E:0x062A):
+            // Immediately after claimInterface(usbInterface, true), send CDC SET_CONTROL_LINE_STATE (value=1).
+            simpleIoDtrRes = try {
+                conn.controlTransfer(0x21, 0x22, 1, 0, null, 0, 2000)
+            } catch (e: Exception) {
+                AppLogger.log("SimpleIO (0x045E:0x062A) CDC SET_CONTROL_LINE_STATE exception: ${e.message}")
+                -1
+            }
+            AppLogger.log(
+                "SimpleIO (0x045E:0x062A) CDC SET_CONTROL_LINE_STATE (0x21, 0x22, val=1, idx=0, 2000ms) -> $simpleIoDtrRes"
+            )
+            // Only invoke SET_INTERFACE on non-zero alternate settings, and re-assert DTR=1 if changed
+            if (targetInterface.alternateSetting != 0) {
+                setIfOk = try {
+                    conn.setInterface(targetInterface)
+                } catch (e: Exception) {
+                    AppLogger.log("Warning: setInterface(#${targetInterface.id} alt=${targetInterface.alternateSetting}) failed: ${e.message}")
+                    false
+                }
+                val dtrReassert = try {
+                    conn.controlTransfer(0x21, 0x22, 1, 0, null, 0, 2000)
+                } catch (_: Exception) {
+                    -1
+                }
+                AppLogger.log("SimpleIO (0x045E:0x062A) re-asserted CDC SET_CONTROL_LINE_STATE -> $dtrReassert")
+            }
+        } else {
+            // Unconditionally send USB SET_INTERFACE (even when alt=0) to reset data toggles and wake
+            // Qualcomm/Lumia UEFI endpoints (critical for 0x0421:0x066E / 0x045E:0x0A00).
+            setIfOk = try {
+                conn.setInterface(targetInterface)
+            } catch (e: Exception) {
+                AppLogger.log("Warning: setInterface(#${targetInterface.id} alt=${targetInterface.alternateSetting}) failed: ${e.message}")
+                false
+            }
         }
 
         // Send USB CLEAR_FEATURE(ENDPOINT_HALT) on BOTH OUT and IN endpoints
@@ -1039,7 +1072,7 @@ class AndroidUsbTransport(context: Context) {
             -1
         }
 
-        // Drain any stale IN bytes with a short 100 ms read before starting NOKI / protocol handshake
+        // Drain any stale IN bytes with a short 100 ms read before starting protocol handshake
         var drainedBytes = 0
         try {
             val drainBuf = ByteArray(inEp.maxPacketSize.coerceAtLeast(512).coerceAtMost(4096))
@@ -1051,18 +1084,19 @@ class AndroidUsbTransport(context: Context) {
         } catch (_: Exception) {
         }
 
-        // Allow Qualcomm/Lumia UEFI endpoints 250 ms to settle after SET_INTERFACE + CLEAR_HALT
+        // Allow Qualcomm/Lumia UEFI endpoints to settle after control transfers / CLEAR_HALT
         try {
-            Thread.sleep(250L)
+            Thread.sleep(if (isSimpleIo062A) 100L else 250L)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
         }
 
         val matchedGuid = msOsGuids[targetInterface.id]
         val matchedLabel = labelForWPinternalsGuid(matchedGuid) ?: matchedGuid
+        val dtrSuffix = simpleIoDtrRes?.let { ", CDC_DTR=$it" } ?: ""
         AppLogger.log(
             "Opened fresh USB Interface #${targetInterface.id} (VID=0x${"%04X".format(dev.vendorId)} PID=0x${"%04X".format(dev.productId)}, " +
-                "alt=${targetInterface.alternateSetting}, setInterface=$setIfOk, " +
+                "alt=${targetInterface.alternateSetting}, setInterface=$setIfOk$dtrSuffix, " +
                 "CLEAR_HALT[OUT=$clearOutRes, IN=$clearInRes], drained=${drainedBytes}B, " +
                 "Class=0x${"%02X".format(targetInterface.interfaceClass)}, Sub=0x${"%02X".format(targetInterface.interfaceSubclass)}, " +
                 "Proto=0x${"%02X".format(targetInterface.interfaceProtocol)}, Name=${targetInterface.name ?: "n/a"}, " +
