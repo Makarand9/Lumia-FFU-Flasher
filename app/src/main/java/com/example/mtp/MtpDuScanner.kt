@@ -250,6 +250,38 @@ class MtpDuScanner(
         ).joinToString(" ").ifBlank { "USB Device" }
         onLog("Target USB device: $productLabel — $vidPidLabel")
 
+        if (MtpDuUpdater.isAndroidUsbDeviceInFlashModeNotMtp(device)) {
+            val modeGuardMsg = "Connected phone ($vidPidLabel) is in UEFI Flash / SimpleIO Mode " +
+                "(0xFF/0xFF/0xFF, no MTP 1.1 Class 6/1/1 interface). MTP Probe & CAB updates require Normal OS Mode — " +
+                "aborting before sending 0x1002."
+            onLog("[MODE GUARD] $modeGuardMsg")
+            return MtpScanSummary(
+                succeeded = false,
+                deviceLabel = "$productLabel ($vidPidLabel)",
+                deviceModel = null,
+                serviceCount = 0,
+                matchedUpdateServices = emptyList(),
+                storageIds = emptyList(),
+                errorMessage = modeGuardMsg
+            )
+        }
+
+        if (MtpDuUpdater.isAndroidUsbDeviceInFlashModeNotMtp(device)) {
+            val modeGuardMsg = "Connected phone ($vidPidLabel) is in UEFI Flash / SimpleIO Mode " +
+                "(0xFF/0xFF/0xFF, no MTP 1.1 Class 6/1/1 interface). MTP Probe & CAB updates require Normal OS Mode — " +
+                "aborting before sending 0x1002."
+            onLog("[MODE GUARD] $modeGuardMsg")
+            return MtpScanSummary(
+                succeeded = false,
+                deviceLabel = "$productLabel ($vidPidLabel)",
+                deviceModel = null,
+                serviceCount = 0,
+                matchedUpdateServices = emptyList(),
+                storageIds = emptyList(),
+                errorMessage = modeGuardMsg
+            )
+        }
+
         // 1. Ensure USB permission
         if (!manager.hasPermission(device)) {
             onLog("USB permission not yet granted. Requesting permission...")

@@ -74,6 +74,7 @@ import com.example.ui.theme.TelemetryRed
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import com.example.mtp.MtpDuUpdater
 import com.example.usb.UsbDeviceSummary
 import com.example.usb.UsbOtgChargeMode
 import com.example.usb.UsbOtgPowerState
@@ -104,6 +105,9 @@ fun CabProbeScreen(
     val preferredDevice = remember(connectedDevices) {
         connectedDevices.firstOrNull { it.vendorId == 0x0421 || it.vendorId == 0x045E }
             ?: connectedDevices.firstOrNull()
+    }
+    val isFlashModeBlocked = remember(preferredDevice) {
+        MtpDuUpdater.isDeviceInFlashModeNotMtp(preferredDevice)
     }
 
     val totalMb = state.totalSelectedBytes / (1024.0 * 1024.0)
@@ -284,10 +288,15 @@ fun CabProbeScreen(
                                             when {
                                                 hasStrictMtp -> "MTP 1.1 Interface (6/1/1) ready"
                                                 hasMtpClass6 -> "MTP Class 6 detected"
+                                                isFlashModeBlocked -> "UEFI Flash Mode (0xFF) — Switch to Normal OS Mode!"
                                                 else -> "Bulk fallback ready"
                                             },
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = if (hasStrictMtp || hasMtpClass6) TelemetryGreen else TelemetryAmber
+                                        color = when {
+                                            hasStrictMtp || hasMtpClass6 -> TelemetryGreen
+                                            isFlashModeBlocked -> TelemetryRed
+                                            else -> TelemetryAmber
+                                        }
                                     )
                                 }
                             } else {
@@ -303,6 +312,13 @@ fun CabProbeScreen(
             }
         }
 
+        // 1a. Mode Guard Banner when phone is in UEFI Flash Mode (0xFF/0xFF/0xFF)
+        if (isFlashModeBlocked && preferredDevice != null) {
+            item {
+                CabFlashModeGuardBanner(device = preferredDevice)
+            }
+        }
+
         // 1b. Connected Device Charging (USB OTG) Switch & Trickle-Charge Control
         item {
             UsbOtgPowerControlCard(
@@ -314,20 +330,24 @@ fun CabProbeScreen(
             )
         }
 
-        // 2. Download CAB Pack (Universal Online) Card
+        // 2. PRIORITY 1 (RECOMMENDED) — Auto-Match via getdulogs (0x9410) + Universal Online CABs
         item {
-            CabPackDownloaderCard(
+            CabPriorityOneAutoMatchCard(
                 state = state,
-                cabProbeHolder = cabProbeHolder
+                cabProbeHolder = cabProbeHolder,
+                preferredDeviceName = preferredDevice?.deviceName,
+                isFlashModeBlocked = isFlashModeBlocked
             )
         }
 
-        // 3. Local Package Pickers Card (Folder / Multiple Files / ZIP) & Active Queue Preview
+        // 3. PRIORITY 2 — Pre-Curated Offline CAB Pack (Hikari Calyx Archive Folder / .zip / .cab)
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = LumiaSurface),
-                border = BorderStroke(1.dp, LumiaBorder),
-                modifier = Modifier.fillMaxWidth()
+                border = BorderStroke(1.dp, LumiaCyan.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("cab_priority2_card")
             ) {
                 Column(
                     modifier = Modifier.padding(14.dp),
@@ -338,11 +358,27 @@ fun CabProbeScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "Select Update Packages (.cab / .spkg)",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = LumiaCyan
-                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.cab_p2_title),
+                                style = MaterialTheme.typography.titleSmall,
+                                color = LumiaCyan,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Surface(
+                                color = LumiaCyan.copy(alpha = 0.14f),
+                                shape = RoundedCornerShape(4.dp),
+                                border = BorderStroke(1.dp, LumiaCyan.copy(alpha = 0.45f))
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.cab_p2_badge),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = LumiaCyan,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
                         if (state.selectedPackages.isNotEmpty()) {
                             TextButton(
                                 onClick = { cabProbeHolder.clearSelectedPackages() },
@@ -355,6 +391,8 @@ fun CabProbeScreen(
                             }
                         }
                     }
+
+                    OfflineCabFolderGuideAccordion()
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -462,7 +500,15 @@ fun CabProbeScreen(
             }
         }
 
-        // 3. Three Core Action Buttons (1. Probe, 2. Clean Staging, 3. Push CABs & Start Update)
+        // 3b. PRIORITY 3 (FALLBACK ONLY) — Manual Resolution / SoC / Language Online Filter
+        item {
+            CabPackDownloaderCard(
+                state = state,
+                cabProbeHolder = cabProbeHolder
+            )
+        }
+
+        // 4. Three Core Action Buttons (1. Probe, 2. Clean Staging, 3. Push CABs & Start Update)
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = LumiaSurface),
@@ -482,7 +528,7 @@ fun CabProbeScreen(
                     // Button 1: Read-Only Probe
                     OutlinedButton(
                         onClick = { cabProbeHolder.scanLumiaMtpServices(preferredDevice?.deviceName) },
-                        enabled = !state.isBusy,
+                        enabled = !state.isBusy && !isFlashModeBlocked,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(48.dp)
@@ -502,7 +548,7 @@ fun CabProbeScreen(
                     // Button 2: Clean Staging (0x9412)
                     OutlinedButton(
                         onClick = { cabProbeHolder.runCleanStaging(preferredDevice?.deviceName) },
-                        enabled = !state.isBusy,
+                        enabled = !state.isBusy && !isFlashModeBlocked,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(48.dp)
@@ -522,7 +568,7 @@ fun CabProbeScreen(
                     // Button 3: Push CABs & Start Update
                     Button(
                         onClick = { showPushConfirmDialog = true },
-                        enabled = !state.isBusy && state.selectedPackages.isNotEmpty(),
+                        enabled = !state.isBusy && !isFlashModeBlocked && state.selectedPackages.isNotEmpty(),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = TelemetryGreen,
                             contentColor = LumiaDeepBg

@@ -77,15 +77,23 @@ class FfuFlasher(
         const val VID_NOKIA = 0x0421
         const val PID_NOKIA_UEFI_FLASH = 0x066E
         const val VID_MICROSOFT = 0x045E
+        const val PID_MICROSOFT_SIMPLE_IO = 0x062A
         const val PID_MICROSOFT_LUMIA_A00 = 0x0A00
         const val PID_MICROSOFT_UEFI_FLASH = 0x0A02
 
         /**
-         * Returns true if the USB VID/PID matches a known Lumia UEFI Flash Spec A or Spec B device.
+         * Returns true if the USB VID/PID matches a known Lumia UEFI Flash Spec A, Spec B,
+         * or SimpleIO (`0x045E:0x062A`) device.
          */
         fun isSupportedLumiaFlashVidPid(vendorId: Int, productId: Int): Boolean {
             return (vendorId == VID_NOKIA && productId == PID_NOKIA_UEFI_FLASH) ||
-                (vendorId == VID_MICROSOFT && (productId == PID_MICROSOFT_LUMIA_A00 || productId == PID_MICROSOFT_UEFI_FLASH))
+                (
+                    vendorId == VID_MICROSOFT && (
+                        productId == PID_MICROSOFT_LUMIA_A00 ||
+                            productId == PID_MICROSOFT_UEFI_FLASH ||
+                            productId == PID_MICROSOFT_SIMPLE_IO
+                        )
+                    )
         }
 
         /**

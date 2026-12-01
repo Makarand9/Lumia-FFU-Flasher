@@ -22,6 +22,7 @@ import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -128,7 +129,7 @@ fun CabPackDownloaderCard(
 
     Card(
         colors = CardDefaults.cardColors(containerColor = LumiaSurface),
-        border = BorderStroke(1.dp, LumiaCyan.copy(alpha = 0.45f)),
+        border = BorderStroke(1.dp, TelemetryAmber.copy(alpha = 0.55f)),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("cab_online_downloader_card")
@@ -147,14 +148,14 @@ fun CabPackDownloaderCard(
                     Text(
                         text = stringResource(R.string.cab_online_title),
                         style = MaterialTheme.typography.titleSmall,
-                        color = LumiaCyan,
+                        color = TelemetryAmber,
                         fontWeight = FontWeight.SemiBold
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Surface(
-                        color = LumiaCyan.copy(alpha = 0.14f),
+                        color = TelemetryAmber.copy(alpha = 0.14f),
                         shape = RoundedCornerShape(4.dp),
-                        border = BorderStroke(1.dp, LumiaCyan.copy(alpha = 0.45f))
+                        border = BorderStroke(1.dp, TelemetryAmber.copy(alpha = 0.5f))
                     ) {
                         Text(
                             text = if (state.buildsLoadedFromGithub) {
@@ -163,7 +164,7 @@ fun CabPackDownloaderCard(
                                 stringResource(R.string.cab_online_badge)
                             },
                             style = MaterialTheme.typography.labelSmall,
-                            color = LumiaCyan,
+                            color = TelemetryAmber,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                         )
                     }
@@ -179,17 +180,37 @@ fun CabPackDownloaderCard(
                         Icon(
                             imageVector = Icons.Default.Refresh,
                             contentDescription = "Refresh W10M build catalog from GitHub",
-                            tint = LumiaCyan
+                            tint = TelemetryAmber
                         )
                     }
                 }
             }
 
-            Text(
-                text = stringResource(R.string.cab_online_subtitle),
-                style = MaterialTheme.typography.bodySmall,
-                color = TextSecondary
-            )
+            // Explicit Fallback-Only Warning Note
+            Surface(
+                color = TelemetryAmber.copy(alpha = 0.12f),
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(1.dp, TelemetryAmber.copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Warning,
+                        contentDescription = "Fallback Only Warning",
+                        tint = TelemetryAmber,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.cab_online_subtitle),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TelemetryAmber
+                    )
+                }
+            }
 
             // 1. W10M Build Selector Dropdown
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -514,11 +535,14 @@ fun CabPackDownloaderCard(
                         .testTag("cab_online_download_result_banner")
                 ) {
                     val mb = dlRes.totalBytes / (1024.0 * 1024.0)
+                    val skip404Text = if (dlRes.notFoundSkippedCount > 0) {
+                        ", ${dlRes.notFoundSkippedCount} HTTP 404 skipped"
+                    } else ""
                     val summaryText = when {
                         dlRes.succeeded ->
                             "Downloaded ${dlRes.packages.size} CAB(s) (${"%.1f".format(mb)} MB) " +
-                                "[${dlRes.downloadedCount} new, ${dlRes.skippedCount} cached] — " +
-                                "auto-loaded below! Tap '3. Push CABs & Start Update' when ready."
+                                "[${dlRes.downloadedCount} new, ${dlRes.skippedCount} cached$skip404Text] — " +
+                                "auto-loaded into queue! Tap '3. Push CABs & Start Update' when ready."
                         dlRes.cancelled ->
                             "Download paused/cancelled (${dlRes.downloadedCount + dlRes.skippedCount} valid CABs saved; tap Download again to resume)."
                         else ->

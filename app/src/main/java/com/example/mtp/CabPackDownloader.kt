@@ -61,7 +61,8 @@ data class CabDownloadResult(
     val downloadedCount: Int,
     val skippedCount: Int,
     val totalBytes: Long,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val notFoundSkippedCount: Int = 0
 )
 
 data class DownloadedCabPackInfo(
@@ -153,9 +154,54 @@ class CabPackDownloader(
     }
 
     /**
-     * Downloads all filtered CABs for [filter] into `baseFilesDir/cab_packs/<build>_<res>_<soc>/`.
-     * Existing valid `.cab` files (non-empty with valid `MSCF` magic) are skipped so interrupted
-     * downloads resume cleanly.
+     * Priority 1 (Recommended): Fetches the selected build's raw `.txt` URL list from GitHub,
+     * matches exact package names read from the phone's `InstalledPackages.txt` (`getdulogs 0x9410`)
+     * plus mandatory core manifests, downloads them with 3-retry resilience + HTTP 404 skipping,
+     * and returns the loaded CAB pack.
+     */
+    fun downloadMatchedCabPack(
+        baseFilesDir: File,
+        build: CabBuildOption,
+        installedPackageNames: Collection<String>,
+        onLog: (String) -> Unit,
+        onProgress: (CabDownloadProgress) -> Unit
+    ): CabDownloadResult {
+        cancelled.set(false)
+        val folderName = buildPackFolderName(build.buildId, "automatch", "getdulogs")
+        val packDir = File(File(baseFilesDir, CAB_PACKS_ROOT_DIR), folderName)
+        return downloadResolvedUrls(
+            packDir = packDir,
+            resolveUrls = {
+                onProgress(
+                    CabDownloadProgress(
+                        stageLabel = "Fetching ${build.buildId} URL list & matching ${installedPackageNames.size} phone packages..."
+                    )
+                )
+                val rawUrl = buildRawUpdatesTxtUrl(build.fileName)
+                onLog("Fetching package manifest: $rawUrl")
+                val text = httpFetcher(rawUrl)
+                val rawLines = text.lineSequence().toList()
+                val matched = matchCabUrlsFromInstalledPackages(
+                    rawLines = rawLines,
+                    installedPackageNames = installedPackageNames,
+                    excludePrereleaseProtected = true
+                )
+                onLog(
+                    "Auto-matched ${matched.size} CAB URL(s) from ${installedPackageNames.size} installed phone package(s) " +
+                        "(+ core manifests) for build ${build.buildId}."
+                )
+                matched
+            },
+            emptyMessage = "No matching .cab URLs in build ${build.buildId} matched the phone's InstalledPackages.txt.",
+            onLog = onLog,
+            onProgress = onProgress
+        )
+    }
+
+    /**
+     * Priority 3 (Manual Filter Fallback): Downloads all filtered CABs for [filter] into
+     * `baseFilesDir/cab_packs/<build>_<res>_<soc>/`. Existing valid `.cab` files are skipped for
+     * clean resume, transient errors retry up to 3 times, and HTTP 404 URLs are skipped with a warning.
      */
     fun downloadCabPack(
         baseFilesDir: File,
@@ -166,6 +212,29 @@ class CabPackDownloader(
         cancelled.set(false)
         val folderName = buildPackFolderName(filter.build.buildId, filter.resolutionId, filter.socId)
         val packDir = File(File(baseFilesDir, CAB_PACKS_ROOT_DIR), folderName)
+        return downloadResolvedUrls(
+            packDir = packDir,
+            resolveUrls = {
+                onProgress(
+                    CabDownloadProgress(
+                        stageLabel = "Fetching ${filter.build.buildId} CAB URL list from GitHub..."
+                    )
+                )
+                fetchAndFilterCabUrls(filter, onLog)
+            },
+            emptyMessage = "No matching .cab URLs found for build ${filter.build.buildId} with current filter.",
+            onLog = onLog,
+            onProgress = onProgress
+        )
+    }
+
+    private fun downloadResolvedUrls(
+        packDir: File,
+        resolveUrls: () -> List<String>,
+        emptyMessage: String,
+        onLog: (String) -> Unit,
+        onProgress: (CabDownloadProgress) -> Unit
+    ): CabDownloadResult {
         if (!packDir.exists() && !packDir.mkdirs()) {
             val msg = "Unable to create download directory: ${packDir.absolutePath}"
             onLog("[ERROR] $msg")
@@ -183,18 +252,13 @@ class CabPackDownloader(
 
         var downloadedCount = 0
         var skippedCount = 0
+        var notFoundSkippedCount = 0
         var totalBytes = 0L
 
         return try {
-            onProgress(
-                CabDownloadProgress(
-                    stageLabel = "Fetching ${filter.build.buildId} CAB URL list from GitHub..."
-                )
-            )
-            val urls = fetchAndFilterCabUrls(filter, onLog)
+            val urls = resolveUrls()
             if (urls.isEmpty()) {
-                val msg = "No matching .cab URLs found for build ${filter.build.buildId} with current filter."
-                onLog("[ERROR] $msg")
+                onLog("[ERROR] $emptyMessage")
                 return CabDownloadResult(
                     succeeded = false,
                     cancelled = false,
@@ -203,7 +267,7 @@ class CabPackDownloader(
                     downloadedCount = 0,
                     skippedCount = 0,
                     totalBytes = 0L,
-                    errorMessage = msg
+                    errorMessage = emptyMessage
                 )
             }
 
@@ -223,7 +287,8 @@ class CabPackDownloader(
                         downloadedCount = downloadedCount,
                         skippedCount = skippedCount,
                         totalBytes = totalBytes,
-                        errorMessage = "Download cancelled by user."
+                        errorMessage = "Download cancelled by user.",
+                        notFoundSkippedCount = notFoundSkippedCount
                     )
                 }
 
@@ -261,54 +326,120 @@ class CabPackDownloader(
                 )
 
                 val partFile = File(packDir, "$fileName.part")
-                if (partFile.exists()) partFile.delete()
-
-                var lastUiUpdateMs = 0L
                 val baseBytesBeforeFile = totalBytes
-                var currentFileReceived = 0L
+                var writtenBytes = -1L
+                var skipped404 = false
+                var lastErr: Exception? = null
 
-                val writtenBytes = try {
-                    fileDownloader(url, partFile, { cancelled.get() }) { delta ->
-                        currentFileReceived += delta
-                        val now = System.currentTimeMillis()
-                        if (now - lastUiUpdateMs >= 150L) {
-                            lastUiUpdateMs = now
-                            val liveTotal = baseBytesBeforeFile + currentFileReceived
-                            onProgress(
-                                CabDownloadProgress(
-                                    completedFiles = idx,
-                                    totalFiles = totalFiles,
-                                    skippedFiles = skippedCount,
-                                    downloadedBytes = liveTotal,
-                                    currentFileName = fileName,
-                                    stageLabel = "Downloading $idx / $totalFiles CABs (${"%.1f".format(liveTotal / (1024.0 * 1024.0))} MB)..."
+                for (attempt in 1..MAX_FILE_DOWNLOAD_ATTEMPTS) {
+                    if (cancelled.get()) {
+                        if (partFile.exists()) partFile.delete()
+                        onLog("Download cancelled during $fileName.")
+                        val partial = MtpDuUpdater.loadLocalDirectoryCabPackages(packDir)
+                        return CabDownloadResult(
+                            succeeded = false,
+                            cancelled = true,
+                            packDirectory = packDir,
+                            packages = partial,
+                            downloadedCount = downloadedCount,
+                            skippedCount = skippedCount,
+                            totalBytes = totalBytes,
+                            errorMessage = "Download cancelled by user.",
+                            notFoundSkippedCount = notFoundSkippedCount
+                        )
+                    }
+
+                    if (partFile.exists()) partFile.delete()
+                    var lastUiUpdateMs = 0L
+                    var currentFileReceived = 0L
+
+                    try {
+                        val received = fileDownloader(url, partFile, { cancelled.get() }) { delta ->
+                            currentFileReceived += delta
+                            val now = System.currentTimeMillis()
+                            if (now - lastUiUpdateMs >= 150L) {
+                                lastUiUpdateMs = now
+                                val liveTotal = baseBytesBeforeFile + currentFileReceived
+                                onProgress(
+                                    CabDownloadProgress(
+                                        completedFiles = idx,
+                                        totalFiles = totalFiles,
+                                        skippedFiles = skippedCount,
+                                        downloadedBytes = liveTotal,
+                                        currentFileName = fileName,
+                                        stageLabel = "Downloading $idx / $totalFiles CABs (${"%.1f".format(liveTotal / (1024.0 * 1024.0))} MB)..."
+                                    )
                                 )
+                            }
+                        }
+
+                        if (!isValidCabFile(partFile)) {
+                            partFile.delete()
+                            throw IOException("Downloaded file $fileName is invalid or not a CAB archive ($received bytes).")
+                        }
+                        writtenBytes = received
+                        lastErr = null
+                        break
+                    } catch (ex: DownloadCancelledException) {
+                        if (partFile.exists()) partFile.delete()
+                        onLog("Download cancelled during $fileName.")
+                        val partial = MtpDuUpdater.loadLocalDirectoryCabPackages(packDir)
+                        return CabDownloadResult(
+                            succeeded = false,
+                            cancelled = true,
+                            packDirectory = packDir,
+                            packages = partial,
+                            downloadedCount = downloadedCount,
+                            skippedCount = skippedCount,
+                            totalBytes = totalBytes,
+                            errorMessage = "Download cancelled by user.",
+                            notFoundSkippedCount = notFoundSkippedCount
+                        )
+                    } catch (ex: HttpNotFoundException) {
+                        if (partFile.exists()) partFile.delete()
+                        notFoundSkippedCount++
+                        skipped404 = true
+                        onLog("[WARN] HTTP 404 Not Found — skipped missing CAB [${idx + 1}/$totalFiles]: $fileName")
+                        break
+                    } catch (ex: Exception) {
+                        if (partFile.exists()) partFile.delete()
+                        lastErr = ex
+                        if (attempt < MAX_FILE_DOWNLOAD_ATTEMPTS) {
+                            onLog(
+                                "[WARN] Attempt $attempt/$MAX_FILE_DOWNLOAD_ATTEMPTS failed for $fileName " +
+                                    "(${ex.message ?: ex.javaClass.simpleName}) — retrying..."
                             )
+                            try {
+                                Thread.sleep(350L * attempt)
+                            } catch (_: InterruptedException) {
+                                Thread.currentThread().interrupt()
+                            }
                         }
                     }
-                } catch (ex: DownloadCancelledException) {
-                    if (partFile.exists()) partFile.delete()
-                    onLog("Download cancelled during $fileName.")
-                    val partial = MtpDuUpdater.loadLocalDirectoryCabPackages(packDir)
-                    return CabDownloadResult(
-                        succeeded = false,
-                        cancelled = true,
-                        packDirectory = packDir,
-                        packages = partial,
-                        downloadedCount = downloadedCount,
-                        skippedCount = skippedCount,
-                        totalBytes = totalBytes,
-                        errorMessage = "Download cancelled by user."
-                    )
-                } catch (ex: Exception) {
-                    if (partFile.exists()) partFile.delete()
-                    throw IOException("Failed downloading $fileName: ${ex.message}", ex)
                 }
 
-                if (!isValidCabFile(partFile)) {
-                    partFile.delete()
-                    throw IOException("Downloaded file $fileName is invalid or not a CAB archive ($writtenBytes bytes).")
+                if (skipped404) {
+                    val doneCount = idx + 1
+                    onProgress(
+                        CabDownloadProgress(
+                            completedFiles = doneCount,
+                            totalFiles = totalFiles,
+                            skippedFiles = skippedCount + notFoundSkippedCount,
+                            downloadedBytes = totalBytes,
+                            currentFileName = "$fileName (404 skipped)",
+                            stageLabel = "Downloading $doneCount / $totalFiles CABs (${"%.1f".format(totalBytes / (1024.0 * 1024.0))} MB)..."
+                        )
+                    )
+                    continue
                 }
+
+                if (lastErr != null || writtenBytes < 0L) {
+                    throw IOException(
+                        "Failed downloading $fileName after $MAX_FILE_DOWNLOAD_ATTEMPTS attempts: ${lastErr?.message}",
+                        lastErr
+                    )
+                }
+
                 if (targetFile.exists()) {
                     targetFile.delete()
                 }
@@ -325,7 +456,7 @@ class CabPackDownloader(
                     CabDownloadProgress(
                         completedFiles = doneCount,
                         totalFiles = totalFiles,
-                        skippedFiles = skippedCount,
+                        skippedFiles = skippedCount + notFoundSkippedCount,
                         downloadedBytes = totalBytes,
                         currentFileName = fileName,
                         stageLabel = "Downloading $doneCount / $totalFiles CABs (${"%.1f".format(totalBytes / (1024.0 * 1024.0))} MB)..."
@@ -334,9 +465,26 @@ class CabPackDownloader(
             }
 
             val loadedPackages = MtpDuUpdater.loadLocalDirectoryCabPackages(packDir)
+            if (loadedPackages.isEmpty()) {
+                val msg = "No valid CAB files were downloaded ($notFoundSkippedCount returned HTTP 404)."
+                onLog("[ERROR] $msg")
+                return CabDownloadResult(
+                    succeeded = false,
+                    cancelled = false,
+                    packDirectory = packDir,
+                    packages = emptyList(),
+                    downloadedCount = downloadedCount,
+                    skippedCount = skippedCount,
+                    totalBytes = totalBytes,
+                    errorMessage = msg,
+                    notFoundSkippedCount = notFoundSkippedCount
+                )
+            }
+
+            val warn404Suffix = if (notFoundSkippedCount > 0) ", $notFoundSkippedCount skipped (HTTP 404)" else ""
             onLog(
                 "CAB pack ready! ${loadedPackages.size} file(s) (${"%.2f".format(totalBytes / (1024.0 * 1024.0))} MB) — " +
-                    "$downloadedCount downloaded, $skippedCount skipped (cached). Auto-loaded into CAB Updater."
+                    "$downloadedCount downloaded, $skippedCount cached$warn404Suffix. Auto-loaded into CAB Updater."
             )
             CabDownloadResult(
                 succeeded = true,
@@ -345,7 +493,8 @@ class CabPackDownloader(
                 packages = loadedPackages,
                 downloadedCount = downloadedCount,
                 skippedCount = skippedCount,
-                totalBytes = totalBytes
+                totalBytes = totalBytes,
+                notFoundSkippedCount = notFoundSkippedCount
             )
         } catch (ex: Exception) {
             val msg = ex.message ?: ex.javaClass.simpleName
@@ -358,12 +507,14 @@ class CabPackDownloader(
                 downloadedCount = downloadedCount,
                 skippedCount = skippedCount,
                 totalBytes = totalBytes,
-                errorMessage = msg
+                errorMessage = msg,
+                notFoundSkippedCount = notFoundSkippedCount
             )
         }
     }
 
     internal class DownloadCancelledException : IOException("Download cancelled")
+    class HttpNotFoundException(val url: String, message: String) : IOException(message)
 
     companion object {
         const val CAB_PACKS_ROOT_DIR = "cab_packs"
@@ -375,6 +526,7 @@ class CabPackDownloader(
         private const val CONNECT_TIMEOUT_MS = 20_000
         private const val READ_TIMEOUT_MS = 45_000
         private const val MAX_REDIRECTS = 8
+        private const val MAX_FILE_DOWNLOAD_ATTEMPTS = 3
         private const val USER_AGENT = "LumiaFFUFlasher-Android/1.0"
 
         val DEFAULT_KNOWN_BUILD_FILES: List<String> = listOf(
@@ -419,19 +571,14 @@ class CabPackDownloader(
             "hi-in"
         )
 
-        private val KNOWN_RESOLUTION_TOKENS = listOf(
-            "480x800",
-            "720x1280",
-            "768x1280",
-            "1080x1920",
-            "1440x2560"
-        )
-
         private val ALWAYS_INCLUDE_TOKENS = listOf(
             "microsoftphonefm.platformmanifest",
             "ms_commsenhancementglobal",
             "ms_commsmessagingglobal"
         )
+
+        // Matches ANY screen resolution token such as res_540x960, res_768x1280, 480x800, 1080x1920, etc.
+        private val ANY_RESOLUTION_REGEX = Regex("(?<![a-z0-9])(?:res_)?(\\d{3,4}x\\d{3,4})(?![a-z0-9])")
 
         // Matches Qualcomm SoC tokens such as qc8960, qc8974, qc8x26, qc8x12, qc8992, qc8994, qc8909, qc8916, etc.
         private val SOC_TOKEN_REGEX = Regex("(?<![a-z0-9])(qc[0-9x]{4})(?![a-z0-9])")
@@ -498,19 +645,132 @@ class CabPackDownloader(
         }
 
         /**
-         * Smartly filters Universal_Updater `.txt` CAB URL lines according to selected
-         * Resolution, Qualcomm SoC, and Languages:
+         * Priority 1 (Recommended): Matches exact package names from column 1 of the phone's
+         * `InstalledPackages.txt` (`getdulogs 0x9410`) against a Universal_Updater `.txt` URL list,
+         * always including mandatory core manifests (`microsoftphonefm.platformmanifest`,
+         * `ms_commsenhancementglobal`, `ms_commsmessagingglobal`) and excluding `prerelease_protected`
+         * by default.
+         */
+        fun matchCabUrlsFromInstalledPackages(
+            rawLines: List<String>,
+            installedPackageNames: Collection<String>,
+            excludePrereleaseProtected: Boolean = true
+        ): List<String> {
+            val normalizedPackages = installedPackageNames
+                .map { pkg ->
+                    pkg.trim().lowercase()
+                        .removeSuffix(".cab")
+                        .removeSuffix(".spkg")
+                        .removeSuffix(".cbsr")
+                }
+                .filter { it.length >= 4 }
+                .toSet()
+
+            // Collect resolution & language tokens explicitly present in the phone's InstalledPackages.txt
+            val installedResTokens = normalizedPackages.flatMap { pkg ->
+                ANY_RESOLUTION_REGEX.findAll(pkg).map { it.groupValues[1] }.toList()
+            }.toSet()
+            val installedLangTokens = normalizedPackages.flatMap { pkg ->
+                LANG_TOKEN_REGEX.findAll(pkg).map { it.groupValues[1] }.toList()
+            }.toSet()
+
+            val normalizedExactSet = HashSet<String>(normalizedPackages.size * 2)
+            for (pkg in normalizedPackages) {
+                normalizedExactSet.add(pkg)
+                normalizedExactSet.add(pkg.replace('.', '_'))
+            }
+
+            return rawLines
+                .asSequence()
+                .map { it.trim() }
+                .filter { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
+                .distinct()
+                .filter { url ->
+                    val lower = url.lowercase()
+
+                    // Always include required core manifests & comms packages
+                    if (ALWAYS_INCLUDE_TOKENS.any { lower.contains(it) }) {
+                        return@filter true
+                    }
+
+                    // Exclude prerelease_protected unless explicitly installed on phone
+                    if (excludePrereleaseProtected && lower.contains("prerelease_protected")) {
+                        val explicitlyInstalled = normalizedPackages.any { it.contains("prerelease_protected") }
+                        if (!explicitlyInstalled) return@filter false
+                    }
+
+                    val fileName = lower.substringBefore('?').substringBefore('#').substringAfterLast('/')
+                    val stem = fileName
+                        .removeSuffix(".cab")
+                        .removeSuffix(".spkg")
+                        .removeSuffix(".cbsr")
+                        .removeSuffix(".cbs")
+                    val stemUnderscore = stem.replace('.', '_')
+
+                    // Guard against matching a different resolution or language variant by substring
+                    val urlResTokens = ANY_RESOLUTION_REGEX.findAll(fileName).map { it.groupValues[1] }.toSet()
+                    if (urlResTokens.isNotEmpty() && installedResTokens.isNotEmpty() &&
+                        urlResTokens.none { it in installedResTokens }
+                    ) {
+                        return@filter false
+                    }
+                    val urlLangTokens = LANG_TOKEN_REGEX.findAll(fileName).map { it.groupValues[1] }.toSet()
+                    if (urlLangTokens.isNotEmpty() && installedLangTokens.isNotEmpty() &&
+                        urlLangTokens.none { it in installedLangTokens }
+                    ) {
+                        return@filter false
+                    }
+
+                    // Direct exact match against filename stem or hash-suffixed Windows Update filename
+                    if (stem in normalizedExactSet || stemUnderscore in normalizedExactSet) {
+                        return@filter true
+                    }
+
+                    normalizedPackages.any { pkg ->
+                        val pkgUnderscore = pkg.replace('.', '_')
+                        matchesPackageToken(stem, pkg) || matchesPackageToken(stemUnderscore, pkgUnderscore)
+                    }
+                }
+                .toList()
+        }
+
+        private fun matchesPackageToken(haystack: String, pkg: String): Boolean {
+            if (haystack == pkg) return true
+            val idx = haystack.indexOf(pkg)
+            if (idx < 0) return false
+            val beforeOk = idx == 0 || !haystack[idx - 1].isLetterOrDigit()
+            val afterIdx = idx + pkg.length
+            if (afterIdx >= haystack.length) return beforeOk
+            val nextChar = haystack[afterIdx]
+            if (nextChar.isLetterOrDigit()) return false
+            // Allow Windows Update trailing hash/extension suffix (e.g. `_<hex>` or `.cbsu`),
+            // but avoid letting a base package accidentally match a distinct `_lang_` or `_res_` subpackage.
+            val remainder = haystack.substring(afterIdx)
+            if (remainder.startsWith("_lang_") || remainder.startsWith(".lang_") ||
+                remainder.startsWith("_res_") || remainder.startsWith(".res_")
+            ) {
+                return false
+            }
+            return beforeOk
+        }
+
+        /**
+         * Priority 3 (Manual Filter Fallback): Smartly filters Universal_Updater `.txt` CAB URL
+         * lines according to selected Resolution, Qualcomm SoC, and Languages:
          * - Always keeps core packages matching `microsoftphonefm.platformmanifest`,
          *   `ms_commsenhancementglobal`, or `ms_commsmessagingglobal`.
+         * - Strictly excludes `prerelease_protected` packages by default.
+         * - Strictly excludes ANY mismatched `res_<W>x<H>` or `<W>x<H>` resolution token
+         *   (e.g., NEVER includes `res_540x960` when `768x1280` is selected).
          * - Keeps core OS packages that do NOT carry a different resolution, SoC (`qcXXXX`),
          *   or `_lang_xx-xx` language token.
-         * - Keeps packages matching the selected Resolution, SoC, and Languages.
          */
         fun filterCabUrls(
             rawLines: List<String>,
             resolutionId: String,
             socId: String,
-            selectedLanguages: Set<String>
+            selectedLanguages: Set<String>,
+            excludePrereleaseProtected: Boolean = true
         ): List<String> {
             val normalizedRes = resolutionId.trim().lowercase()
             val filterByRes = normalizedRes.isNotEmpty() && normalizedRes != "all"
@@ -537,15 +797,22 @@ class CabPackDownloader(
                         return@filter true
                     }
 
-                    // 2. Resolution filter
+                    // 2. Exclude prerelease_protected packages by default
+                    if (excludePrereleaseProtected && lower.contains("prerelease_protected")) {
+                        return@filter false
+                    }
+
+                    // 3. Strict Resolution filter — catches ANY res_<W>x<H> or <W>x<H> token (including res_540x960, etc.)
                     if (filterByRes) {
-                        val foundResTokens = KNOWN_RESOLUTION_TOKENS.filter { lower.contains(it) }
+                        val foundResTokens = ANY_RESOLUTION_REGEX.findAll(lower)
+                            .map { it.groupValues[1] }
+                            .toSet()
                         if (foundResTokens.isNotEmpty() && normalizedRes !in foundResTokens) {
                             return@filter false
                         }
                     }
 
-                    // 3. Qualcomm SoC filter (matches any qcXXXX token)
+                    // 4. Qualcomm SoC filter (matches any qcXXXX token)
                     if (filterBySoc) {
                         val foundSocTokens = SOC_TOKEN_REGEX.findAll(lower)
                             .map { it.groupValues[1] }
@@ -555,7 +822,7 @@ class CabPackDownloader(
                         }
                     }
 
-                    // 4. Language filter (_lang_xx-xx)
+                    // 5. Language filter (_lang_xx-xx)
                     if (filterByLang) {
                         val foundLangTokens = LANG_TOKEN_REGEX.findAll(lower)
                             .map { it.groupValues[1] }
@@ -706,6 +973,9 @@ class CabPackDownloader(
             val conn = openConnectionFollowingRedirects(url)
             try {
                 val code = conn.responseCode
+                if (code == 404) {
+                    throw HttpNotFoundException(url, "HTTP 404 Not Found: $url")
+                }
                 if (code !in 200..299) {
                     throw IOException("HTTP $code downloading $url")
                 }

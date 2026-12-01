@@ -77,7 +77,7 @@ class QualcommFirehose(
             0x20, 0x50, 0x61, 0x79, 0x6C, 0x6F, 0x61, 0x64
         )
 
-        private const val STREAM_CHUNK_BYTES = 0x10000 // 64 KiB streaming cap for large RAW_DATA spans
+        private const val STREAM_CHUNK_BYTES = 0x4000 // 16 KiB streaming cap aligned with Android usbfs 16 KB bulkTransfer limit
         private const val MAX_FIREHOSE_RESPONSE_READS = 64
 
         /**

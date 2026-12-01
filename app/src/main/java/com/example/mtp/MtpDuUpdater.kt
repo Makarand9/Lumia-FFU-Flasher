@@ -19,6 +19,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipInputStream
+import com.example.usb.UsbDeviceSummary
 
 enum class CabPackageSourceType {
     DOCUMENT_URI,
@@ -62,6 +63,19 @@ data class CabUpdateResult(
     val elapsedMs: Long,
     val updateStarted: Boolean,
     val disconnectedAfterStart: Boolean = false,
+    val errorMessage: String? = null
+)
+
+/**
+ * Result of reading the phone's installed package list via MTP vendor opcode `0x9410` (`getdulogs`).
+ */
+data class DuLogsResult(
+    val succeeded: Boolean,
+    val deviceLogCabFile: File? = null,
+    val cabSizeBytes: Long = 0L,
+    val extractedFilesInCab: List<String> = emptyList(),
+    val installedPackagesRawText: String? = null,
+    val installedPackageNames: List<String> = emptyList(),
     val errorMessage: String? = null
 )
 
@@ -175,6 +189,285 @@ class MtpDuUpdater(
             } catch (_: Exception) {
             }
         }
+    }
+
+    /**
+     * Priority 1 (Recommended): Reads `DeviceLog.cab` from the connected phone via MTP opcode
+     * `0x9410` (`getdulogs`, `param1 = 1`), saves it to `[cacheDir]/DeviceLog.cab` in 16 KB chunks,
+     * decodes `InstalledPackages.txt` (uncompressed or MSZIP) via [CabReader], and returns the
+     * phone's exact column-1 installed package names.
+     */
+    suspend fun fetchDuLogs0x9410(
+        cacheDir: File,
+        preferredDeviceName: String? = null,
+        onLog: (String) -> Unit
+    ): DuLogsResult {
+        cancelled.set(false)
+        onLog("=== Lumia CAB Updater — Read Phone Packages (getdulogs 0x9410) ===")
+
+        val transport = openMtpTransport(preferredDeviceName, onLog)
+            ?: return DuLogsResult(
+                succeeded = false,
+                errorMessage = "Could not open Lumia MTP 1.1 interface. Ensure the phone is in Normal OS Mode (NOT UEFI Flash Mode)."
+            )
+
+        return executeGetDuLogsOnTransport(transport, cacheDir, onLog)
+    }
+
+    internal fun executeGetDuLogsOnTransport(
+        transport: MtpBulkTransport,
+        cacheDir: File,
+        onLog: (String) -> Unit
+    ): DuLogsResult {
+        activeTransport = transport
+        transactionId = 0
+        var sessionOpened = false
+
+        try {
+            setupAndVerifyMtpDuSession(onLog)
+            sessionOpened = true
+
+            onLog("")
+            onLog("--- Requesting Device Update Logs (getdulogs 0x9410, param1=1) ---")
+            val txId = transactionId++
+            val cmd = MtpDuScanner.buildCommandContainer(
+                opCode = OP_DU_GET_DU_LOGS,
+                transactionId = txId,
+                params = intArrayOf(1)
+            )
+            val written = transport.bulkOut(cmd, cmd.size, CHUNK_OUT_TIMEOUT_MS)
+            if (written != cmd.size) {
+                throw IOException("MTP Bulk-OUT failed for getdulogs (0x9410): wrote $written/${cmd.size}B.")
+            }
+
+            if (!cacheDir.exists()) {
+                cacheDir.mkdirs()
+            }
+            val cabFile = File(cacheDir, "DeviceLog.cab")
+            if (cabFile.exists()) {
+                cabFile.delete()
+            }
+
+            // Stream Data-IN container (type=2) directly to DeviceLog.cab in <= 16 KB chunks
+            val (dataBytesWritten, respPacket) = readDataContainerToFileAndResponse(
+                transport = transport,
+                destFile = cabFile,
+                readTimeoutMs = RESPONSE_TIMEOUT_MS,
+                onLog = onLog
+            )
+
+            onLog("getdulogs (0x9410) response: ${MtpDuScanner.formatResponseCode(respPacket.code)} ($dataBytesWritten bytes received)")
+            if (respPacket.code != MtpDuScanner.RESP_OK) {
+                val msg = "getdulogs (0x9410) failed with ${MtpDuScanner.formatResponseCode(respPacket.code)}"
+                onLog("[ERROR] $msg")
+                return DuLogsResult(
+                    succeeded = false,
+                    deviceLogCabFile = cabFile.takeIf { it.exists() },
+                    cabSizeBytes = dataBytesWritten,
+                    errorMessage = msg
+                )
+            }
+
+            if (!CabPackDownloader.isValidCabFile(cabFile)) {
+                val msg = "Received DeviceLog.cab ($dataBytesWritten bytes) does not start with valid MSCF header."
+                onLog("[ERROR] $msg")
+                return DuLogsResult(
+                    succeeded = false,
+                    deviceLogCabFile = cabFile,
+                    cabSizeBytes = dataBytesWritten,
+                    errorMessage = msg
+                )
+            }
+
+            onLog("Saved valid MSCF archive to ${cabFile.name} (${dataBytesWritten / 1024L} KB). Inspecting contents...")
+            val cabEntries = CabReader.listFiles(cabFile)
+            onLog("DeviceLog.cab contains ${cabEntries.size} file(s): ${cabEntries.take(8).joinToString(", ")}${if (cabEntries.size > 8) ", ..." else ""}")
+
+            val rawInstalledBytes = CabReader.extractFile(cabFile, "InstalledPackages.txt")
+                ?: CabReader.extractFirstMatching(cabFile) { name ->
+                    name.contains("installedpackages", ignoreCase = true) && name.endsWith(".txt", ignoreCase = true)
+                }?.second
+                ?: CabReader.extractFirstMatching(cabFile) { name ->
+                    name.contains("packages", ignoreCase = true) && name.endsWith(".txt", ignoreCase = true)
+                }?.second
+
+            if (rawInstalledBytes == null) {
+                val msg = "DeviceLog.cab decoded cleanly (${cabEntries.size} files), but InstalledPackages.txt was not found."
+                onLog("[ERROR] $msg")
+                return DuLogsResult(
+                    succeeded = false,
+                    deviceLogCabFile = cabFile,
+                    cabSizeBytes = dataBytesWritten,
+                    extractedFilesInCab = cabEntries,
+                    errorMessage = msg
+                )
+            }
+
+            val decodedText = CabReader.decodeTextSmart(rawInstalledBytes)
+            val packageNames = CabReader.parseInstalledPackagesColumn1(decodedText)
+            onLog("Extracted InstalledPackages.txt (${rawInstalledBytes.size} bytes) -> parsed ${packageNames.size} unique installed package(s).")
+            if (packageNames.isNotEmpty()) {
+                onLog("Sample packages: ${packageNames.take(5).joinToString(", ")}")
+            }
+
+            return DuLogsResult(
+                succeeded = packageNames.isNotEmpty(),
+                deviceLogCabFile = cabFile,
+                cabSizeBytes = dataBytesWritten,
+                extractedFilesInCab = cabEntries,
+                installedPackagesRawText = decodedText,
+                installedPackageNames = packageNames,
+                errorMessage = if (packageNames.isEmpty()) "InstalledPackages.txt was empty or contained no recognizable package names." else null
+            )
+        } catch (ex: Exception) {
+            val msg = ex.message ?: ex.javaClass.simpleName
+            onLog("[ERROR] getdulogs (0x9410) failed: $msg")
+            return DuLogsResult(
+                succeeded = false,
+                errorMessage = msg
+            )
+        } finally {
+            closeSessionSafely(sessionOpened, updateAlreadyStarted = false, onLog = onLog)
+            activeTransport = null
+            try {
+                transport.close()
+                onLog("USB interface released and connection closed.")
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /**
+     * Streams a potentially large MTP Data-IN container (e.g. `DeviceLog.cab` from `0x9410`)
+     * directly to [destFile] in <= 16 KB Bulk-IN reads, then reads and returns the trailing
+     * MTP Response container (`type = 3`).
+     */
+    private fun readDataContainerToFileAndResponse(
+        transport: MtpBulkTransport,
+        destFile: File,
+        readTimeoutMs: Int,
+        onLog: (String) -> Unit
+    ): Pair<Long, ContainerPacket> {
+        val maxPkt = transport.maxInPacketSize.coerceAtLeast(64)
+        val bufSize = ((MAX_USBFS_BULK_BYTES / maxPkt).coerceAtLeast(1) * maxPkt).coerceAtMost(MAX_USBFS_BULK_BYTES)
+        val buf = ByteArray(bufSize)
+        val hdrAcc = ByteArrayOutputStream(64)
+
+        var zlpCount = 0
+        while (hdrAcc.size() < MTP_HEADER_SIZE) {
+            val n = transport.bulkIn(buf, buf.size, readTimeoutMs)
+            if (n < 0) throw IOException("MTP Bulk-IN read failed waiting for 0x9410 Data container (returned $n).")
+            if (n == 0) {
+                zlpCount++
+                if (zlpCount > 2) throw IOException("MTP Bulk-IN returned consecutive empty packets waiting for 0x9410.")
+                continue
+            }
+            zlpCount = 0
+            hdrAcc.write(buf, 0, n)
+        }
+
+        val initial = hdrAcc.toByteArray()
+        val totalLen = MtpDuScanner.readUInt32LE(initial, 0).toLong() and 0xFFFFFFFFL
+        val type = MtpDuScanner.readUInt16LE(initial, 4)
+        val code = MtpDuScanner.readUInt16LE(initial, 6)
+
+        // Device returned an immediate Response container (e.g., error code without Data phase)
+        if (type == MtpDuScanner.CONTAINER_TYPE_RESPONSE) {
+            val respPayload = if (initial.size > MTP_HEADER_SIZE) {
+                initial.copyOfRange(MTP_HEADER_SIZE, initial.size)
+            } else ByteArray(0)
+            return 0L to ContainerPacket(type, code, respPayload, null)
+        }
+
+        if (type != MtpDuScanner.CONTAINER_TYPE_DATA) {
+            throw IOException("Expected MTP Data (0x0002) for 0x9410, got type ${MtpDuScanner.hex16(type)}.")
+        }
+
+        val indeterminateLength = totalLen == 0xFFFFFFFFL
+        if (!indeterminateLength && totalLen < MTP_HEADER_SIZE.toLong()) {
+            throw IOException("Invalid MTP Data container length $totalLen for 0x9410.")
+        }
+
+        var bytesWrittenToFile = 0L
+        var leftover: ByteArray? = null
+
+        FileOutputStream(destFile).use { fos ->
+            if (!indeterminateLength) {
+                val expectedPayloadBytes = totalLen - MTP_HEADER_SIZE.toLong()
+                val initialPayloadAvail = (initial.size - MTP_HEADER_SIZE).coerceAtLeast(0)
+                if (initialPayloadAvail > 0) {
+                    val toWrite = minOf(initialPayloadAvail.toLong(), expectedPayloadBytes).toInt()
+                    fos.write(initial, MTP_HEADER_SIZE, toWrite)
+                    bytesWrittenToFile += toWrite
+                    if (initialPayloadAvail > toWrite) {
+                        leftover = initial.copyOfRange(MTP_HEADER_SIZE + toWrite, initial.size)
+                    }
+                }
+
+                var stalled = 0
+                while (bytesWrittenToFile < expectedPayloadBytes) {
+                    val rem = expectedPayloadBytes - bytesWrittenToFile
+                    val req = if (rem >= buf.size.toLong()) {
+                        buf.size
+                    } else {
+                        (((rem.toInt() + maxPkt - 1) / maxPkt) * maxPkt).coerceAtMost(buf.size)
+                    }
+                    val n = transport.bulkIn(buf, req, readTimeoutMs)
+                    if (n < 0) {
+                        throw IOException("MTP Bulk-IN failed streaming DeviceLog.cab at $bytesWrittenToFile/$expectedPayloadBytes B (res=$n).")
+                    }
+                    if (n == 0) {
+                        stalled++
+                        if (stalled > 2) {
+                            throw IOException("MTP Bulk-IN stalled streaming DeviceLog.cab at $bytesWrittenToFile/$expectedPayloadBytes B.")
+                        }
+                        continue
+                    }
+                    stalled = 0
+                    if (n.toLong() > rem) {
+                        fos.write(buf, 0, rem.toInt())
+                        bytesWrittenToFile += rem
+                        leftover = buf.copyOfRange(rem.toInt(), n)
+                    } else {
+                        fos.write(buf, 0, n)
+                        bytesWrittenToFile += n
+                    }
+                }
+            } else {
+                // Indeterminate length (0xFFFFFFFF): read until a short packet (< maxPkt) or ZLP terminates Data phase
+                onLog("0x9410 Data container uses indeterminate length (0xFFFFFFFF); streaming until short packet/ZLP...")
+                if (initial.size > MTP_HEADER_SIZE) {
+                    val firstChunkLen = initial.size - MTP_HEADER_SIZE
+                    fos.write(initial, MTP_HEADER_SIZE, firstChunkLen)
+                    bytesWrittenToFile += firstChunkLen
+                }
+                var finished = initial.size % maxPkt != 0
+                while (!finished) {
+                    val n = transport.bulkIn(buf, buf.size, readTimeoutMs)
+                    if (n < 0) {
+                        throw IOException("MTP Bulk-IN failed streaming indeterminate DeviceLog.cab (res=$n).")
+                    }
+                    if (n == 0) {
+                        finished = true
+                    } else {
+                        fos.write(buf, 0, n)
+                        bytesWrittenToFile += n
+                        if (n < buf.size && (n % maxPkt != 0)) {
+                            finished = true
+                        }
+                    }
+                }
+            }
+            fos.flush()
+        }
+
+        val response = readContainer(transport, readTimeoutMs, leftover)
+        if (response.type != MtpDuScanner.CONTAINER_TYPE_RESPONSE) {
+            throw IOException(
+                "Expected MTP Response (0x0003) after 0x9410 DeviceLog.cab Data, got type ${MtpDuScanner.hex16(response.type)}"
+            )
+        }
+        return bytesWrittenToFile to response
     }
 
     /**
@@ -759,6 +1052,15 @@ class MtpDuUpdater(
 
         onLog("Target USB device: ${device.deviceName} (VID=${MtpDuScanner.hex16(device.vendorId)} PID=${MtpDuScanner.hex16(device.productId)})")
 
+        if (isAndroidUsbDeviceInFlashModeNotMtp(device)) {
+            onLog(
+                "[MODE GUARD] Connected phone (${MtpDuScanner.hex16(device.vendorId)}:${MtpDuScanner.hex16(device.productId)}) " +
+                    "is in UEFI Flash / SimpleIO Mode (0xFF/0xFF/0xFF, no MTP Class 6/1/1 interface). " +
+                    "MTP CAB operations require Normal OS Mode (booted into WP8.1/W10M with screen unlocked) — aborting before sending 0x1002."
+            )
+            return null
+        }
+
         if (!manager.hasPermission(device)) {
             onLog("Requesting USB permission...")
             val granted = requestUsbPermission?.invoke(device) == true
@@ -902,9 +1204,50 @@ class MtpDuUpdater(
 
         // Verified Lumia MtpDuDeviceService GUID & Vendor Opcodes
         const val MTP_DU_SERVICE_GUID = "{7CCD96AE-D8B9-4A96-BB1F-2EC3B8247EC9}"
+        const val OP_DU_GET_DU_LOGS = 0x9410
         const val OP_DU_START_UPDATE = 0x9411
         const val OP_DU_CLEAN_STAGING = 0x9412
         const val OP_DU_TRANSFER_CAB = 0x9413
+
+        private val UEFI_FLASH_PIDS = setOf(0x066E, 0x0A02, 0x062A, 0x0714, 0x05EE, 0x0658)
+
+        /**
+         * Mode Guard helper for UI & USB checks: returns `true` when the connected phone has NO
+         * MTP Class 6 (Still Image / MTP 1.1) interface and appears to be in UEFI Flash / SimpleIO
+         * Mode (`0xFF/0xFF/0xFF`, e.g. `0x045E:0x062A`, `0x0421:0x066E`, `0x045E:0x0A02`) or EDL 9008.
+         */
+        fun isDeviceInFlashModeNotMtp(device: UsbDeviceSummary?): Boolean {
+            if (device == null) return false
+            val hasMtpClass6 = device.interfaces.any { it.interfaceClass == 6 }
+            if (hasMtpClass6) return false
+            val isKnownFlashVidPid = ((device.vendorId == 0x0421 || device.vendorId == 0x045E) &&
+                device.productId in UEFI_FLASH_PIDS) ||
+                (device.vendorId == 0x05C6 && device.productId == 0x9008)
+            val allVendorSpecific = device.interfaces.isNotEmpty() &&
+                device.interfaces.all {
+                    it.interfaceClass == 0xFF && it.interfaceSubclass == 0xFF && it.interfaceProtocol == 0xFF
+                }
+            return isKnownFlashVidPid || allVendorSpecific
+        }
+
+        internal fun isAndroidUsbDeviceInFlashModeNotMtp(device: UsbDevice): Boolean {
+            var hasMtpClass6 = false
+            var allVendorFf = device.interfaceCount > 0
+            for (i in 0 until device.interfaceCount) {
+                val iface = device.getInterface(i)
+                if (iface.interfaceClass == UsbConstants.USB_CLASS_STILL_IMAGE) {
+                    hasMtpClass6 = true
+                }
+                if (!(iface.interfaceClass == 0xFF && iface.interfaceSubclass == 0xFF && iface.interfaceProtocol == 0xFF)) {
+                    allVendorFf = false
+                }
+            }
+            if (hasMtpClass6) return false
+            val isKnownFlashVidPid = ((device.vendorId == 0x0421 || device.vendorId == 0x045E) &&
+                device.productId in UEFI_FLASH_PIDS) ||
+                (device.vendorId == 0x05C6 && device.productId == 0x9008)
+            return isKnownFlashVidPid || allVendorFf
+        }
 
         /**
          * Prefers Interface with class=6, sub=1, proto=1 (MTP/PTP Interface 0 on Lumia),

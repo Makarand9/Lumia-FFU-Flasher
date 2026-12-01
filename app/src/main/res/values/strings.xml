@@ -25,12 +25,22 @@
     <string name="cab_probe_clear_btn">Clear</string>
     <string name="cab_probe_log_header">MTP 1.1 CAB UPDATER LOG</string>
     <string name="cab_probe_log_placeholder">Connect a normally booted WP8.1/W10M Lumia (screen unlocked) via USB OTG.\n  1. Probe Device (Read-Only) — verify MtpDuDeviceService\n  2. Clean Staging (0x9412) — clear prior staged CABs\n  3. Download Online CAB Pack or Pick Folder / .cab Files / .zip &amp; Push CABs (0x9413 + 0x9411)</string>
-    <string name="cab_online_title">Download CAB Pack (Universal Online)</string>
-    <string name="cab_online_badge">UNIVERSAL_UPDATER • WINDOWS UPDATE CDN</string>
-    <string name="cab_online_subtitle">Fetch official signed W10M CAB URL lists from GitHub (fadilfadz01/Universal_Updater), filter for any Lumia resolution, SoC, and languages, download directly from Microsoft Windows Update, and auto-load into the CAB Updater.</string>
-    <string name="cab_online_download_btn">Download CAB Pack</string>
+    <string name="cab_online_title">Priority 3 (Fallback Only): Manual Online CAB Filter</string>
+    <string name="cab_online_badge">PRIORITY 3 • MANUAL FILTER FALLBACK</string>
+    <string name="cab_online_subtitle">Use Priority 1 (getdulogs 0x9410) whenever possible. Manual Resolution/SoC/Language filtering strictly excludes mismatched res_&lt;W&gt;x&lt;H&gt; and prerelease_protected packages, retries 3x on drops, and skips HTTP 404 files.</string>
+    <string name="cab_online_download_btn">Download Manually Filtered CAB Pack</string>
     <string name="cab_online_cancel_btn">Cancel Download</string>
     <string name="cab_online_delete_packs_btn">Delete Downloaded Packs</string>
+    <string name="cab_p1_title">Priority 1 (Recommended): Auto-Match via getdulogs (0x9410)</string>
+    <string name="cab_p1_badge">PRIORITY 1 • RECOMMENDED • EXACT MATCH</string>
+    <string name="cab_p1_subtitle">Reads DeviceLog.cab (0x9410) directly from your connected Lumia, decodes InstalledPackages.txt (NONE/MSZIP), and auto-matches exact CABs + core manifests from fadilfadz01/Universal_Updater.</string>
+    <string name="cab_p1_read_btn">1-Tap: Read Phone Packages (getdulogs 0x9410)</string>
+    <string name="cab_p1_reading_btn">Reading DeviceLog.cab (0x9410)…</string>
+    <string name="cab_p2_title">Priority 2: Pre-Curated Offline CAB Pack (Local / Hikari Calyx)</string>
+    <string name="cab_p2_badge">PRIORITY 2 • OFFLINE FOLDER / .ZIP / .CAB</string>
+    <string name="cab_p2_guide_btn">Which Offline Folder to Pick? (All Models)</string>
+    <string name="cab_mode_guard_title">UEFI Flash Mode Detected — MTP CAB Pushing Unavailable</string>
+    <string name="cab_mode_guard_body">This phone currently exposes Vendor-Specific 0xFF/0xFF/0xFF Flash endpoints with no MTP 1.1 (Class 6/1/1) interface. MTP getdulogs &amp; CAB pushing require Normal OS Mode (booted into WP8.1/W10M with screen unlocked). Use the PROBE tab to boot to Normal mode, or reboot the phone normally.</string>
 
     <string name="cd_share_log">Share session log file</string>
     <string name="cd_usb_refresh">Scan connected USB OTG devices</string>

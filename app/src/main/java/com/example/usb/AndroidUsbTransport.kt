@@ -17,12 +17,14 @@ import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbEndpoint
 import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
+import android.hardware.usb.UsbRequest
 import android.os.Build
 import androidx.core.content.ContextCompat
 import com.example.protocol.HexConverter
 import com.example.protocol.PhoneInterfaces
 import com.example.protocol.WPinternalsException
 import com.example.util.AppLogger
+import java.nio.ByteBuffer
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -92,12 +94,89 @@ class AndroidUsbConnection(
     var lastWrittenBytes: ByteArray? = null
         private set
 
+    private val isSimpleIo062A: Boolean =
+        usbDevice.vendorId == 0x045E && usbDevice.productId == 0x062A
+
+    /**
+     * Async URB fallback via Android [UsbRequest] (`USBDEVFS_SUBMITURB`) used once if
+     * synchronous `bulkTransfer()` returns `-1` on `0x045E:0x062A` (Lumia SimpleIO).
+     */
+    private fun transferViaUsbRequest(
+        endpoint: UsbEndpoint,
+        data: ByteArray,
+        offset: Int,
+        length: Int,
+        timeoutMs: Int,
+        isOut: Boolean
+    ): Int {
+        val request = UsbRequest()
+        return try {
+            if (!request.initialize(connection, endpoint)) {
+                return -1
+            }
+            val allocLen = length.coerceAtLeast(1)
+            val directBuf = ByteBuffer.allocateDirect(allocLen)
+            if (isOut) {
+                if (length > 0) {
+                    directBuf.put(data, offset, length)
+                }
+                directBuf.flip()
+            } else {
+                directBuf.limit(length.coerceAtMost(allocLen))
+            }
+
+            val queued = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                request.queue(directBuf)
+            } else {
+                @Suppress("DEPRECATION")
+                request.queue(directBuf, length)
+            }
+            if (!queued) {
+                return -1
+            }
+
+            val completed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                connection.requestWait(timeoutMs.toLong())
+            } else {
+                connection.requestWait()
+            }
+            if (completed != request) {
+                try {
+                    request.cancel()
+                } catch (_: Exception) {
+                }
+                return -1
+            }
+
+            if (isOut) {
+                length
+            } else {
+                val received = directBuf.position().coerceIn(0, length)
+                directBuf.flip()
+                if (received > 0) {
+                    directBuf.get(data, offset, received)
+                }
+                received
+            }
+        } catch (e: Exception) {
+            AppLogger.log("UsbRequest fallback error on ep 0x${"%02X".format(endpoint.address)}: ${e.message}")
+            -1
+        } finally {
+            try {
+                request.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     /**
      * Writes [length] bytes starting at [startOffset] over [outEndpoint], NEVER passing more than
      * [MAX_BULK_TRANSFER_BYTES] (16,384 bytes) in a single [UsbDeviceConnection.bulkTransfer] call.
      *
      * Uses the Android API 18+ `bulkTransfer(endpoint, buffer, offset, length, timeout)` overload
      * and retries any slice returning `<= 0` up to [MAX_SLICE_RETRIES] (3) times before throwing.
+     * On `0x045E:0x062A` (Lumia SimpleIO), if `bulkTransfer` returns `-1`, automatically retries
+     * once via [UsbRequest].
      */
     fun writeBulkChunked(
         outEndpoint: UsbEndpoint,
@@ -113,6 +192,7 @@ class AndroidUsbConnection(
         }
         lastWrittenBytes = snap
 
+        var usbRequestTriedOffset = -1
         return writeBulkChunkedInternal(
             data = data,
             startOffset = startOffset,
@@ -129,7 +209,16 @@ class AndroidUsbConnection(
                 )
             }
         ) { buf, off, sliceLen ->
-            connection.bulkTransfer(outEndpoint, buf, off, sliceLen, timeoutMs)
+            var res = connection.bulkTransfer(outEndpoint, buf, off, sliceLen, timeoutMs)
+            if (res < 0 && isSimpleIo062A && usbRequestTriedOffset != off) {
+                usbRequestTriedOffset = off
+                AppLogger.log(
+                    "0x045E:0x062A bulkTransfer OUT returned $res on ep 0x${"%02X".format(outEndpoint.address)}; " +
+                        "retrying once via UsbRequest (${sliceLen}B)..."
+                )
+                res = transferViaUsbRequest(outEndpoint, buf, off, sliceLen, timeoutMs, isOut = true)
+            }
+            res
         }
     }
 
@@ -155,15 +244,31 @@ class AndroidUsbConnection(
      */
     fun readPipe(buffer: ByteArray, offset: Int = 0, length: Int = buffer.size, timeoutMs: Int = 15000): Int {
         var totalRead = 0
+        var usbRequestTried = false
         while (totalRead < length) {
             val sliceLen = minOf(MAX_BULK_TRANSFER_BYTES, length - totalRead)
-            val readCount = connection.bulkTransfer(
+            var readCount = connection.bulkTransfer(
                 inputEndpoint,
                 buffer,
                 offset + totalRead,
                 sliceLen,
                 timeoutMs
             )
+            if (readCount < 0 && isSimpleIo062A && !usbRequestTried && totalRead == 0) {
+                usbRequestTried = true
+                AppLogger.log(
+                    "0x045E:0x062A bulkTransfer IN returned $readCount on ep 0x${"%02X".format(inputEndpoint.address)}; " +
+                        "retrying once via UsbRequest (${sliceLen}B)..."
+                )
+                readCount = transferViaUsbRequest(
+                    inputEndpoint,
+                    buffer,
+                    offset + totalRead,
+                    sliceLen,
+                    timeoutMs,
+                    isOut = false
+                )
+            }
             if (readCount < 0) {
                 if (totalRead > 0) break
                 val lastHex = lastWrittenBytes?.let { HexConverter.convertHexToString(it, "") }
@@ -797,6 +902,7 @@ class AndroidUsbTransport(context: Context) {
             }
             else -> {
                 msOsGuids.entries.firstOrNull { it.value.equals(GUID_LUMIA_FLASH, ignoreCase = true) }?.key
+                    ?: msOsGuids.entries.firstOrNull { it.value.equals(GUID_SIMPLE_IO, ignoreCase = true) }?.key
             }
         }
 
@@ -900,6 +1006,7 @@ class AndroidUsbTransport(context: Context) {
             )
         }
 
+        // Always open a fresh UsbDeviceConnection for the current UsbDevice (never reuse a stale handle)
         val conn = manager.openDevice(dev)
             ?: throw WPinternalsException("Failed to open device.", "UsbManager.openDevice returned null for ${dev.deviceName}.")
 
@@ -911,18 +1018,52 @@ class AndroidUsbTransport(context: Context) {
             )
         }
 
-        if (targetInterface.alternateSetting != 0) {
-            try {
-                conn.setInterface(targetInterface)
-            } catch (e: Exception) {
-                AppLogger.log("Warning: setInterface(#${targetInterface.id} alt=${targetInterface.alternateSetting}) failed: ${e.message}")
+        // Unconditionally send USB SET_INTERFACE (even when alt=0) to reset data toggles and wake
+        // Qualcomm/Lumia UEFI endpoints (critical for 0x045E:0x062A SimpleIO & 0x0421:0x066E).
+        val setIfOk = try {
+            conn.setInterface(targetInterface)
+        } catch (e: Exception) {
+            AppLogger.log("Warning: setInterface(#${targetInterface.id} alt=${targetInterface.alternateSetting}) failed: ${e.message}")
+            false
+        }
+
+        // Send USB CLEAR_FEATURE(ENDPOINT_HALT) on BOTH OUT and IN endpoints
+        val clearOutRes = try {
+            conn.controlTransfer(0x02, 0x01, 0, outEp.address, null, 0, 1000)
+        } catch (_: Exception) {
+            -1
+        }
+        val clearInRes = try {
+            conn.controlTransfer(0x02, 0x01, 0, inEp.address, null, 0, 1000)
+        } catch (_: Exception) {
+            -1
+        }
+
+        // Drain any stale IN bytes with a short 100 ms read before starting NOKI / protocol handshake
+        var drainedBytes = 0
+        try {
+            val drainBuf = ByteArray(inEp.maxPacketSize.coerceAtLeast(512).coerceAtMost(4096))
+            for (attempt in 0 until 4) {
+                val n = conn.bulkTransfer(inEp, drainBuf, drainBuf.size, 100)
+                if (n <= 0) break
+                drainedBytes += n
             }
+        } catch (_: Exception) {
+        }
+
+        // Allow Qualcomm/Lumia UEFI endpoints 250 ms to settle after SET_INTERFACE + CLEAR_HALT
+        try {
+            Thread.sleep(250L)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
         }
 
         val matchedGuid = msOsGuids[targetInterface.id]
         val matchedLabel = labelForWPinternalsGuid(matchedGuid) ?: matchedGuid
         AppLogger.log(
-            "Opened USB Interface #${targetInterface.id} (alt=${targetInterface.alternateSetting}, " +
+            "Opened fresh USB Interface #${targetInterface.id} (VID=0x${"%04X".format(dev.vendorId)} PID=0x${"%04X".format(dev.productId)}, " +
+                "alt=${targetInterface.alternateSetting}, setInterface=$setIfOk, " +
+                "CLEAR_HALT[OUT=$clearOutRes, IN=$clearInRes], drained=${drainedBytes}B, " +
                 "Class=0x${"%02X".format(targetInterface.interfaceClass)}, Sub=0x${"%02X".format(targetInterface.interfaceSubclass)}, " +
                 "Proto=0x${"%02X".format(targetInterface.interfaceProtocol)}, Name=${targetInterface.name ?: "n/a"}, " +
                 "GUID=${matchedLabel ?: "none"}, OUT=0x${"%02X".format(outEp.address)}, IN=0x${"%02X".format(inEp.address)})"

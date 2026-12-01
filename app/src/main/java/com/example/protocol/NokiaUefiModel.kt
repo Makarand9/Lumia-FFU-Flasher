@@ -56,16 +56,21 @@ open class NokiaUefiModel(
     /**
      * Original C#: `NokiaUEFIModel.ExecuteRawMethod(byte[] RawMethod, int Length)` in `Models/Lumia/UEFI/NokiaUEFIModel.cs`
      */
-    open fun executeRawMethod(rawMethod: ByteArray, length: Int = rawMethod.size, label: String = "RAW"): ByteArray? {
+    open fun executeRawMethod(
+        rawMethod: ByteArray,
+        length: Int = rawMethod.size,
+        label: String = "RAW",
+        timeoutMs: Int = 15000
+    ): ByteArray? {
         val buffer = ByteArray(0x8000) // At least 0x4408 for receiving GPT packet (per C# comment)
         var result: ByteArray? = null
         val txPreview = HexConverter.convertHexToString(rawMethod, " ", maxBytes = 32)
         lastCommandBytes = rawMethod.copyOf(length.coerceAtMost(64))
 
         synchronized(usbConnection.usbLock) {
-            usbConnection.writePipe(rawMethod, 0, length)
+            usbConnection.writePipe(rawMethod, 0, length, timeoutMs = timeoutMs)
             try {
-                val outputLength = usbConnection.readPipe(buffer, 0, buffer.size)
+                val outputLength = usbConnection.readPipe(buffer, 0, buffer.size, timeoutMs = timeoutMs)
                 if (outputLength > 0) {
                     result = ByteArray(outputLength)
                     System.arraycopy(buffer, 0, result!!, 0, outputLength)
@@ -85,11 +90,16 @@ open class NokiaUefiModel(
     /**
      * Original C#: `NokiaUEFIModel.ExecuteRawVoidMethod(byte[] RawMethod, int Length)` in `Models/Lumia/UEFI/NokiaUEFIModel.cs`
      */
-    open fun executeRawVoidMethod(rawMethod: ByteArray, length: Int = rawMethod.size, label: String = "VOID") {
+    open fun executeRawVoidMethod(
+        rawMethod: ByteArray,
+        length: Int = rawMethod.size,
+        label: String = "VOID",
+        timeoutMs: Int = 15000
+    ) {
         val txPreview = HexConverter.convertHexToString(rawMethod, " ", maxBytes = 32)
         lastCommandBytes = rawMethod.copyOf(length.coerceAtMost(64))
         synchronized(usbConnection.usbLock) {
-            usbConnection.writePipe(rawMethod, 0, length)
+            usbConnection.writePipe(rawMethod, 0, length, timeoutMs = timeoutMs)
             AppLogger.logHexExchange(label, txPreview, "<void command>", "SENT")
         }
     }
@@ -97,10 +107,10 @@ open class NokiaUefiModel(
     /**
      * Original C#: `NokiaUEFIModel.Hello()` in `Models/Lumia/UEFI/NokiaUEFIModel.cs`
      */
-    fun hello(): Boolean {
+    fun hello(timeoutMs: Int = 3000): Boolean {
         val request = ByteArray(4)
         ByteOperations.writeAsciiString(request, 0, HelloSignature)
-        val response = executeRawMethod(request, label = "NOKI (Hello)")
+        val response = executeRawMethod(request, label = "NOKI (Hello)", timeoutMs = timeoutMs)
             ?: throw WPinternalsException("Bad connection", "No response from phone to Hello (NOKI) command.")
         if (ByteOperations.readAsciiString(response, 0, 4) != HelloSignature) {
             throw WPinternalsException(
@@ -114,10 +124,10 @@ open class NokiaUefiModel(
     /**
      * Original C#: `NokiaUEFIModel.GetFlashAppType()` in `Models/Lumia/UEFI/NokiaUEFIModel.cs`
      */
-    fun getFlashAppType(): FlashAppType {
+    fun getFlashAppType(timeoutMs: Int = 3000): FlashAppType {
         val request = ByteArray(4)
         ByteOperations.writeAsciiString(request, 0, InfoQuerySignature)
-        val response = executeRawMethod(request, label = "NOKV (GetFlashAppType)")
+        val response = executeRawMethod(request, label = "NOKV (GetFlashAppType)", timeoutMs = timeoutMs)
         if (response == null || response.size < 6 || ByteOperations.readAsciiString(response, 0, 4) == "NOKU") {
             throw UnsupportedOperationException("GetFlashAppType: NOKU or empty response")
         }

@@ -231,15 +231,32 @@ class LumiaFlashOrchestrator(
         return connection.use { conn ->
             try {
                 val uefiModel = NokiaUefiModel(conn)
-                // Read-only NOKI hello handshake
+                // Read-only NOKI hello handshake with fast 3,000 ms timeout so a stalled pipe fails fast
                 val helloResponse = uefiModel.executeRawMethod(
                     byteArrayOf('N'.code.toByte(), 'O'.code.toByte(), 'K'.code.toByte(), 'I'.code.toByte()),
-                    label = "NOKI (Hello)"
+                    label = "NOKI (Hello)",
+                    timeoutMs = 3000
                 )
                 val helloOk = helloResponse != null && helloResponse.size >= 4 &&
                     ByteOperations.readAsciiString(helloResponse, 0, 4) == "NOKI"
 
-                val appType = uefiModel.getFlashAppType()
+                val appType = try {
+                    uefiModel.getFlashAppType(timeoutMs = 3000)
+                } catch (e: Exception) {
+                    if (!helloOk) {
+                        val hint = "USB pipe stalled or timed out (3s) on ${deviceSummary.vidHex}:${deviceSummary.pidHex} " +
+                            "during NOKI/NOKV handshake. Unplug and re-plug USB OTG, or hold Power + Volume Down (10s) to reboot " +
+                            "the Lumia into fresh UEFI Flash / Normal mode and retry PROBE."
+                        AppLogger.log("PROBE fast-fail: $hint (${e.message})")
+                        return ProbeResult(
+                            usbDevice = deviceSummary,
+                            detectedAppType = null,
+                            uefiHelloSucceeded = false,
+                            errorMessage = hint
+                        )
+                    }
+                    throw e
+                }
                 AppLogger.log("Detected UEFI FlashAppType: $appType (NOKI=$helloOk)")
 
                 when (appType) {

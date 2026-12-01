@@ -13,6 +13,7 @@ import com.example.mtp.CabPackageSourceType
 import com.example.mtp.CabPushProgress
 import com.example.mtp.CabUpdateResult
 import com.example.mtp.DownloadedCabPackInfo
+import com.example.mtp.DuLogsResult
 import com.example.mtp.MtpDuScanner
 import com.example.mtp.MtpDuUpdater
 import com.example.mtp.MtpScanSummary
@@ -37,6 +38,7 @@ data class CabProbeUiState(
     val isScanning: Boolean = false,
     val isCleaning: Boolean = false,
     val isPushing: Boolean = false,
+    val isReadingDuLogs: Boolean = false,
     val isLoadingPackages: Boolean = false,
     val selectedPackages: List<CabPackageItem> = emptyList(),
     val packageSourceLabel: String? = null,
@@ -44,8 +46,9 @@ data class CabProbeUiState(
     val pushProgress: CabPushProgress? = null,
     val lastSummary: MtpScanSummary? = null,
     val lastUpdateResult: CabUpdateResult? = null,
+    val lastDuLogsResult: DuLogsResult? = null,
     val logLines: List<String> = emptyList(),
-    // Universal Online CAB Pack Downloader state
+    // Universal Online CAB Pack Downloader state (Priority 1 Auto-Match + Priority 3 Manual Fallback)
     val availableBuilds: List<CabBuildOption> = defaultBuildOptions,
     val isLoadingBuilds: Boolean = false,
     val buildsLoadedFromGithub: Boolean = false,
@@ -54,12 +57,13 @@ data class CabProbeUiState(
     val selectedSoc: String = "All",
     val selectedLanguages: Set<String> = setOf("en-us"),
     val isDownloadingPack: Boolean = false,
+    val isAutoMatchDownload: Boolean = false,
     val downloadProgress: CabDownloadProgress? = null,
     val lastDownloadResult: CabDownloadResult? = null,
     val downloadedPacks: List<DownloadedCabPackInfo> = emptyList()
 ) {
     val isBusy: Boolean
-        get() = isScanning || isCleaning || isPushing || isDownloadingPack
+        get() = isScanning || isCleaning || isPushing || isReadingDuLogs || isDownloadingPack
 
     val totalSelectedBytes: Long
         get() = selectedPackages.sumOf { it.sizeBytes.coerceAtLeast(0L) }
@@ -164,8 +168,107 @@ class CabProbeStateHolder(
     }
 
     /**
-     * Downloads the filtered CAB pack from Windows Update CDN into
-     * `filesDir/cab_packs/<build>_<res>_<soc>/`, skipping already-downloaded valid files,
+     * Priority 1 (Recommended): Sends MTP `0x9410` (`getdulogs`, `param1=1`), saves `DeviceLog.cab`
+     * to `cacheDir`, extracts `InstalledPackages.txt` (NONE or MSZIP), and stores the phone's
+     * exact column-1 package names so the user can auto-match & download exact CABs.
+     */
+    fun readPhonePackagesViaGetDuLogs(preferredDeviceName: String? = null) {
+        val current = _uiState.value
+        if (current.isBusy) return
+
+        _uiState.value = current.copy(
+            isReadingDuLogs = true,
+            lastDuLogsResult = null,
+            logLines = current.logLines + listOf(
+                "[${nowStamp()}] Priority 1: Reading installed phone packages via getdulogs (0x9410)..."
+            )
+        )
+
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                usbTransport.operationMutex.withLock {
+                    usbTransport.refreshDevices()
+                    updater.fetchDuLogs0x9410(
+                        cacheDir = application.cacheDir,
+                        preferredDeviceName = preferredDeviceName,
+                        onLog = { msg -> appendLogBlock(msg) }
+                    )
+                }
+            }
+            _uiState.value = _uiState.value.copy(
+                isReadingDuLogs = false,
+                lastDuLogsResult = result
+            )
+        }
+    }
+
+    /**
+     * Priority 1 (Recommended): Matches the phone's `InstalledPackages.txt` package list
+     * against the selected build in `fadilfadz01/Universal_Updater`, downloads the exact
+     * matched CABs (+ core manifests) with 3-retry resilience + HTTP 404 skipping, and
+     * auto-loads them into the CAB push queue.
+     */
+    fun startAutoMatchedPackDownload() {
+        val current = _uiState.value
+        val installedPackages = current.lastDuLogsResult?.installedPackageNames.orEmpty()
+        if (current.isBusy || installedPackages.isEmpty()) return
+
+        val build = current.selectedBuild
+        _uiState.value = current.copy(
+            isDownloadingPack = true,
+            isAutoMatchDownload = true,
+            lastDownloadResult = null,
+            packageError = null,
+            downloadProgress = CabDownloadProgress(
+                stageLabel = "Matching ${installedPackages.size} phone packages against build ${build.buildId}..."
+            ),
+            logLines = current.logLines + listOf(
+                "[${nowStamp()}] Priority 1 Auto-Match Download: Build=${build.buildId}, " +
+                    "${installedPackages.size} installed phone package(s)"
+            )
+        )
+
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                packDownloader.downloadMatchedCabPack(
+                    baseFilesDir = application.filesDir,
+                    build = build,
+                    installedPackageNames = installedPackages,
+                    onLog = { msg -> appendLogBlock(msg) },
+                    onProgress = { prog ->
+                        _uiState.value = _uiState.value.copy(downloadProgress = prog)
+                    }
+                )
+            }
+            val packs = withContext(Dispatchers.IO) {
+                CabPackDownloader.listDownloadedPacks(application.filesDir)
+            }
+
+            _uiState.value = if (result.succeeded && result.packages.isNotEmpty()) {
+                _uiState.value.copy(
+                    isDownloadingPack = false,
+                    isAutoMatchDownload = false,
+                    lastDownloadResult = result,
+                    downloadedPacks = packs,
+                    selectedPackages = result.packages,
+                    packageSourceLabel = "Auto-Matched (${build.buildId} • getdulogs 0x9410)",
+                    packageError = null,
+                    lastUpdateResult = null
+                )
+            } else {
+                _uiState.value.copy(
+                    isDownloadingPack = false,
+                    isAutoMatchDownload = false,
+                    lastDownloadResult = result,
+                    downloadedPacks = packs
+                )
+            }
+        }
+    }
+
+    /**
+     * Priority 3 (Manual Filter Fallback): Downloads the filtered CAB pack from Windows Update CDN
+     * into `filesDir/cab_packs/<build>_<res>_<soc>/`, skipping already-downloaded valid files,
      * and auto-loads the resulting folder directly into [CabProbeUiState.selectedPackages].
      */
     fun startOnlinePackDownload() {
@@ -181,13 +284,14 @@ class CabProbeStateHolder(
 
         _uiState.value = current.copy(
             isDownloadingPack = true,
+            isAutoMatchDownload = false,
             lastDownloadResult = null,
             packageError = null,
             downloadProgress = CabDownloadProgress(
                 stageLabel = "Fetching ${filter.build.buildId} URL list from GitHub..."
             ),
             logLines = current.logLines + listOf(
-                "[${nowStamp()}] Starting Universal Online CAB Pack download: " +
+                "[${nowStamp()}] Priority 3 Manual Online CAB Pack download: " +
                     "Build=${filter.build.buildId}, Res=${filter.resolutionId}, SoC=${filter.socId}, " +
                     "Langs=${filter.languages.sorted().joinToString(",")}"
             )
@@ -211,6 +315,7 @@ class CabProbeStateHolder(
             _uiState.value = if (result.succeeded && result.packages.isNotEmpty()) {
                 _uiState.value.copy(
                     isDownloadingPack = false,
+                    isAutoMatchDownload = false,
                     lastDownloadResult = result,
                     downloadedPacks = packs,
                     selectedPackages = result.packages,
@@ -221,6 +326,7 @@ class CabProbeStateHolder(
             } else {
                 _uiState.value.copy(
                     isDownloadingPack = false,
+                    isAutoMatchDownload = false,
                     lastDownloadResult = result,
                     downloadedPacks = packs
                 )
