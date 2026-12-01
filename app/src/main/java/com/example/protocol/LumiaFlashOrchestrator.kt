@@ -1046,23 +1046,28 @@ class LumiaFlashOrchestrator(
                     }
                 }
 
+                // Reuse FriendlyName already verified by PROBE / DRY RUN — do NOT send a redundant
+                // SioId (0x01) before SioFlash (0x02) on 0x045E:0x062A.
+                val probedFriendlyName = ticket.phonePlatformId.trim()
+                val probeCheck = FfuFlasher.verifyPlatformIdCompatibility(
+                    ffuPlatformIds = ticket.ffuPlatformIds,
+                    phonePlatformId = probedFriendlyName
+                )
+                if (!probeCheck.isMatched) {
+                    throw WPinternalsException(
+                        probeCheck.errorMessage
+                            ?: "Aborting SimpleIO Flash: Probed DeviceFriendlyName '$probedFriendlyName' does not match FFU Platform ID '${ticket.ffuPlatformId}'."
+                    )
+                }
+                AppLogger.log(
+                    "SimpleIO FLASH: Reusing PROBE-verified DeviceFriendlyName='$probedFriendlyName'; " +
+                        "opening 0x045E:0x062A and entering SioFlash (0x02) directly (skipping redundant SioId 0x01)."
+                )
+
                 val sioConn = usbTransport.openConnection(targetDevice.deviceName)
                 sioConn.use { conn ->
                     val sioModel = SimpleIoModel(AndroidSimpleIoTransport(conn))
                     activeSimpleIoModel = sioModel
-
-                    // MANDATORY PRE-FLASH SAFETY CHECK: Re-verify live DeviceFriendlyName via SioId (0x01)
-                    val liveId = sioModel.readId(timeoutMs = 3000)
-                    val liveCheck = FfuFlasher.verifyPlatformIdCompatibility(
-                        ffuPlatformIds = ticket.ffuPlatformIds,
-                        phonePlatformId = liveId.deviceFriendlyName
-                    )
-                    if (!liveCheck.isMatched) {
-                        throw WPinternalsException(
-                            liveCheck.errorMessage
-                                ?: "Aborting SimpleIO Flash: Live DeviceFriendlyName '${liveId.deviceFriendlyName}' does not match FFU Platform ID '${ticket.ffuPlatformId}'."
-                        )
-                    }
 
                     pfd = context.contentResolver.openFileDescriptor(ffuUri, "r")
                         ?: throw WPinternalsException("Unable to open FFU file descriptor for SimpleIO streaming.")

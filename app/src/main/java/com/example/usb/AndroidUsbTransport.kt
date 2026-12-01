@@ -1021,10 +1021,14 @@ class AndroidUsbTransport(context: Context) {
         val isSimpleIo062A = dev.vendorId == 0x045E && dev.productId == 0x062A
         var setIfOk = false
         var simpleIoDtrRes: Int? = null
+        var clearOutRes: Int? = null
+        var clearInRes: Int? = null
+        var drainedBytes = 0
 
         if (isSimpleIo062A) {
-            // REQUIRED SIMPLEIO WAKE-UP CONTROL TRANSFER (fixes bulkTransfer -1 on 0x045E:0x062A):
-            // Immediately after claimInterface(usbInterface, true), send CDC SET_CONTROL_LINE_STATE (value=1).
+            // REQUIRED SIMPLEIO WAKE-UP CONTROL TRANSFER (0x045E:0x062A):
+            // ONLY call claimInterface(targetInterface, true) followed by CDC SET_CONTROL_LINE_STATE (val=1).
+            // NEVER send CLEAR_HALT (0x02, 0x01) or setInterface on 0x045E:0x062A (breaks IN ep 0x82 data toggle on Android).
             simpleIoDtrRes = try {
                 conn.controlTransfer(0x21, 0x22, 1, 0, null, 0, 2000)
             } catch (e: Exception) {
@@ -1034,21 +1038,6 @@ class AndroidUsbTransport(context: Context) {
             AppLogger.log(
                 "SimpleIO (0x045E:0x062A) CDC SET_CONTROL_LINE_STATE (0x21, 0x22, val=1, idx=0, 2000ms) -> $simpleIoDtrRes"
             )
-            // Only invoke SET_INTERFACE on non-zero alternate settings, and re-assert DTR=1 if changed
-            if (targetInterface.alternateSetting != 0) {
-                setIfOk = try {
-                    conn.setInterface(targetInterface)
-                } catch (e: Exception) {
-                    AppLogger.log("Warning: setInterface(#${targetInterface.id} alt=${targetInterface.alternateSetting}) failed: ${e.message}")
-                    false
-                }
-                val dtrReassert = try {
-                    conn.controlTransfer(0x21, 0x22, 1, 0, null, 0, 2000)
-                } catch (_: Exception) {
-                    -1
-                }
-                AppLogger.log("SimpleIO (0x045E:0x062A) re-asserted CDC SET_CONTROL_LINE_STATE -> $dtrReassert")
-            }
         } else {
             // Unconditionally send USB SET_INTERFACE (even when alt=0) to reset data toggles and wake
             // Qualcomm/Lumia UEFI endpoints (critical for 0x0421:0x066E / 0x045E:0x0A00).
@@ -1058,46 +1047,49 @@ class AndroidUsbTransport(context: Context) {
                 AppLogger.log("Warning: setInterface(#${targetInterface.id} alt=${targetInterface.alternateSetting}) failed: ${e.message}")
                 false
             }
-        }
 
-        // Send USB CLEAR_FEATURE(ENDPOINT_HALT) on BOTH OUT and IN endpoints
-        val clearOutRes = try {
-            conn.controlTransfer(0x02, 0x01, 0, outEp.address, null, 0, 1000)
-        } catch (_: Exception) {
-            -1
-        }
-        val clearInRes = try {
-            conn.controlTransfer(0x02, 0x01, 0, inEp.address, null, 0, 1000)
-        } catch (_: Exception) {
-            -1
-        }
-
-        // Drain any stale IN bytes with a short 100 ms read before starting protocol handshake
-        var drainedBytes = 0
-        try {
-            val drainBuf = ByteArray(inEp.maxPacketSize.coerceAtLeast(512).coerceAtMost(4096))
-            for (attempt in 0 until 4) {
-                val n = conn.bulkTransfer(inEp, drainBuf, drainBuf.size, 100)
-                if (n <= 0) break
-                drainedBytes += n
+            // Send USB CLEAR_FEATURE(ENDPOINT_HALT) on BOTH OUT and IN endpoints
+            clearOutRes = try {
+                conn.controlTransfer(0x02, 0x01, 0, outEp.address, null, 0, 1000)
+            } catch (_: Exception) {
+                -1
             }
-        } catch (_: Exception) {
-        }
+            clearInRes = try {
+                conn.controlTransfer(0x02, 0x01, 0, inEp.address, null, 0, 1000)
+            } catch (_: Exception) {
+                -1
+            }
 
-        // Allow Qualcomm/Lumia UEFI endpoints to settle after control transfers / CLEAR_HALT
-        try {
-            Thread.sleep(if (isSimpleIo062A) 100L else 250L)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
+            // Drain any stale IN bytes with a short 100 ms read before starting protocol handshake
+            try {
+                val drainBuf = ByteArray(inEp.maxPacketSize.coerceAtLeast(512).coerceAtMost(4096))
+                for (attempt in 0 until 4) {
+                    val n = conn.bulkTransfer(inEp, drainBuf, drainBuf.size, 100)
+                    if (n <= 0) break
+                    drainedBytes += n
+                }
+            } catch (_: Exception) {
+            }
+
+            // Allow Qualcomm/Lumia UEFI endpoints to settle after SET_INTERFACE + CLEAR_HALT
+            try {
+                Thread.sleep(250L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
         }
 
         val matchedGuid = msOsGuids[targetInterface.id]
         val matchedLabel = labelForWPinternalsGuid(matchedGuid) ?: matchedGuid
         val dtrSuffix = simpleIoDtrRes?.let { ", CDC_DTR=$it" } ?: ""
+        val clearSuffix = if (isSimpleIo062A) {
+            ", CLEAR_HALT=skipped(SimpleIO)"
+        } else {
+            ", CLEAR_HALT[OUT=$clearOutRes, IN=$clearInRes], drained=${drainedBytes}B"
+        }
         AppLogger.log(
             "Opened fresh USB Interface #${targetInterface.id} (VID=0x${"%04X".format(dev.vendorId)} PID=0x${"%04X".format(dev.productId)}, " +
-                "alt=${targetInterface.alternateSetting}, setInterface=$setIfOk$dtrSuffix, " +
-                "CLEAR_HALT[OUT=$clearOutRes, IN=$clearInRes], drained=${drainedBytes}B, " +
+                "alt=${targetInterface.alternateSetting}, setInterface=$setIfOk$dtrSuffix$clearSuffix, " +
                 "Class=0x${"%02X".format(targetInterface.interfaceClass)}, Sub=0x${"%02X".format(targetInterface.interfaceSubclass)}, " +
                 "Proto=0x${"%02X".format(targetInterface.interfaceProtocol)}, Name=${targetInterface.name ?: "n/a"}, " +
                 "GUID=${matchedLabel ?: "none"}, OUT=0x${"%02X".format(outEp.address)}, IN=0x${"%02X".format(inEp.address)})"
