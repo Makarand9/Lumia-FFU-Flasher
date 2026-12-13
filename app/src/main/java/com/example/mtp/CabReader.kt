@@ -317,8 +317,31 @@ object CabReader {
     }
 
     /**
-     * Smartly decodes Windows Phone text files (`InstalledPackages.txt`) handling UTF-8 BOM,
-     * UTF-16LE/BE BOM, BOM-less UTF-16LE, or plain UTF-8/ASCII.
+     * Returns the base filename of a CAB entry after stripping any `/` or `\` folder prefix.
+     */
+    fun baseFileName(entryName: String): String {
+        return entryName.trim().substringAfterLast('\\').substringAfterLast('/')
+    }
+
+    /**
+     * Finds and extracts the Windows Phone installed-packages file from `DeviceLog.cab`,
+     * matching case-insensitively by base filename (stripping any `/` or `\` folder prefix):
+     * 1. `installedpackages.csv` (primary Windows Phone `getdulogs` output)
+     * 2. `installedpackages.txt` (fallback)
+     *
+     * Returns `Pair(entryName, rawBytes)` or `null` if neither file exists in [cabFile].
+     */
+    fun extractInstalledPackagesFile(cabFile: File): Pair<String, ByteArray>? {
+        val index = parseIndex(cabFile)
+        val entry = index.files.firstOrNull { baseFileName(it.name).equals("installedpackages.csv", ignoreCase = true) }
+            ?: index.files.firstOrNull { baseFileName(it.name).equals("installedpackages.txt", ignoreCase = true) }
+            ?: return null
+        return entry.name to extractEntry(cabFile, index, entry)
+    }
+
+    /**
+     * Smartly decodes Windows Phone text/CSV files (`InstalledPackages.csv` / `InstalledPackages.txt`)
+     * handling UTF-8 BOM, UTF-16LE/BE BOM, BOM-less UTF-16LE, or plain UTF-8/ASCII.
      */
     fun decodeTextSmart(bytes: ByteArray): String {
         if (bytes.isEmpty()) return ""
@@ -352,6 +375,155 @@ object CabReader {
     }
 
     /**
+     * Dispatches package list parsing based on the extracted filename:
+     * - `.csv` -> [parseInstalledPackagesCsv]
+     * - `.txt` (or other) -> [parseInstalledPackagesColumn1]
+     */
+    fun parseInstalledPackages(text: String, fileName: String): List<String> {
+        return if (baseFileName(fileName).endsWith(".csv", ignoreCase = true)) {
+            parseInstalledPackagesCsv(text)
+        } else {
+            parseInstalledPackagesColumn1(text)
+        }
+    }
+
+    /**
+     * Parses Windows Phone `InstalledPackages.csv`:
+     * - Strips UTF-8 BOM (`\uFEFF`), trims whitespace and surrounding quotes on every cell.
+     * - Skips empty lines, comment/divider lines, and CSV header rows (e.g. `Owner,PackageName` or `Name`).
+     * - Extracts the package name column from comma-separated rows (typically column 2, or the
+     *   header-identified package column, or whichever column holds the dot-separated package identity).
+     */
+    fun parseInstalledPackagesCsv(text: String): List<String> {
+        val results = LinkedHashSet<String>()
+        val normalizedText = text.trimStart('\uFEFF')
+        var detectedPackageColIndex: Int? = null
+
+        val headerKeywords = setOf(
+            "owner", "packagename", "package", "packageidentity", "name",
+            "version", "partition", "component", "subcomponent", "release",
+            "build", "cpu", "architecture", "installedpackages", "installed", "total"
+        )
+        val packageHeaderTokens = setOf("packagename", "package", "packageidentity", "name")
+
+        for (rawLine in normalizedText.lineSequence()) {
+            val line = rawLine.trim().trimStart('\uFEFF')
+            if (line.isEmpty()) continue
+            if (line.startsWith("#") || line.startsWith("//") || line.startsWith("---") || line.startsWith("===")) {
+                continue
+            }
+
+            val cells = splitCsvLine(line).map { cell ->
+                cell.trim().trimStart('\uFEFF').trim('"', '\'').trim()
+            }
+            if (cells.all { it.isEmpty() }) continue
+
+            val hasAnyPackageIdentity = cells.any { isDotPackageIdentity(it) || isUnderscorePackageIdentity(it) }
+            val lowerCells = cells.map { it.lowercase() }
+
+            // Skip CSV header rows (e.g. "Owner,PackageName,..." or "Name,Version,...")
+            if (!hasAnyPackageIdentity) {
+                val matchingPkgHeaderIdx = lowerCells.indexOfFirst { it in packageHeaderTokens }
+                val isHeaderRow = matchingPkgHeaderIdx >= 0 ||
+                    lowerCells.any { it in headerKeywords }
+                if (isHeaderRow) {
+                    if (matchingPkgHeaderIdx >= 0 && detectedPackageColIndex == null) {
+                        detectedPackageColIndex = matchingPkgHeaderIdx
+                    }
+                    continue
+                }
+            }
+
+            val candidate: String? = selectCsvPackageColumn(cells, detectedPackageColIndex)
+            if (candidate != null) {
+                val cleaned = candidate.trim('"', '\'', ' ', '\t').trimEnd(':', ',', ';')
+                if (cleaned.length >= 4 && !isNumericVersion(cleaned) && cleaned.lowercase() !in headerKeywords) {
+                    results.add(cleaned)
+                }
+            }
+        }
+        return results.toList()
+    }
+
+    private fun selectCsvPackageColumn(cells: List<String>, detectedPackageColIndex: Int?): String? {
+        if (cells.isEmpty()) return null
+        if (cells.size == 1) {
+            val only = cells[0]
+            return if (isDotPackageIdentity(only) || isUnderscorePackageIdentity(only)) only else null
+        }
+
+        // 1. If header told us the exact PackageName column and it contains a valid identity, prefer it
+        if (detectedPackageColIndex != null && detectedPackageColIndex in cells.indices) {
+            val hdrCell = cells[detectedPackageColIndex]
+            if (isDotPackageIdentity(hdrCell) || isUnderscorePackageIdentity(hdrCell)) {
+                return hdrCell
+            }
+        }
+
+        // 2. Typical WP getdulogs CSV layout: column 2 (index 1), e.g. Owner,PackageName,...
+        if (cells.size > 1 && isDotPackageIdentity(cells[1])) {
+            return cells[1]
+        }
+
+        // 3. Otherwise whichever column contains the dot-separated package identity
+        cells.firstOrNull { isDotPackageIdentity(it) }?.let { return it }
+
+        // 4. Fallback for underscore-only package names (e.g. MS_CommsEnhancementGlobal): prefer column 2, then any
+        if (cells.size > 1 && isUnderscorePackageIdentity(cells[1])) {
+            return cells[1]
+        }
+        cells.firstOrNull { isUnderscorePackageIdentity(it) }?.let { return it }
+
+        return null
+    }
+
+    private fun splitCsvLine(line: String): List<String> {
+        val cells = ArrayList<String>(4)
+        val current = StringBuilder()
+        var inQuotes = false
+        var i = 0
+        while (i < line.length) {
+            val ch = line[i]
+            when {
+                ch == '"' -> {
+                    if (inQuotes && i + 1 < line.length && line[i + 1] == '"') {
+                        current.append('"')
+                        i++
+                    } else {
+                        inQuotes = !inQuotes
+                    }
+                }
+                ch == ',' && !inQuotes -> {
+                    cells.add(current.toString())
+                    current.setLength(0)
+                }
+                else -> current.append(ch)
+            }
+            i++
+        }
+        cells.add(current.toString())
+        return cells
+    }
+
+    private val versionRegex = Regex("^\\d+(\\.\\d+)+$")
+
+    private fun isNumericVersion(value: String): Boolean = versionRegex.matches(value)
+
+    private fun isDotPackageIdentity(value: String): Boolean {
+        if (value.length < 4 || !value.contains('.')) return false
+        if (isNumericVersion(value)) return false
+        if (value.any { it.isWhitespace() }) return false
+        return value.any { it.isLetter() }
+    }
+
+    private fun isUnderscorePackageIdentity(value: String): Boolean {
+        if (value.length < 4 || !value.contains('_')) return false
+        if (isNumericVersion(value)) return false
+        if (value.any { it.isWhitespace() }) return false
+        return value.any { it.isLetter() }
+    }
+
+    /**
      * Parses column 1 package names from Windows Phone `InstalledPackages.txt`
      * (handles tab, comma, semicolon, pipe, or whitespace-delimited columns, skips
      * header/divider lines, and returns unique package names preserving order).
@@ -368,13 +540,13 @@ object CabReader {
             }
 
             // Take column 1 before tab/comma/semicolon/pipe/whitespace or ` : `
-            val col1 = line.substringBefore(" : ").split(splitRegex).firstOrNull()?.trim().orEmpty()
+            val col1 = line.substringBefore(" : ").split(splitRegex).firstOrNull()?.trim()?.trim('"', '\'').orEmpty()
             if (col1.length < 4) continue
 
             val lower = col1.lowercase()
             if (lower == "packagename" || lower == "package" || lower == "name" ||
                 lower == "installedpackages" || lower == "installed" || lower == "version" ||
-                lower == "partition" || lower == "total"
+                lower == "partition" || lower == "total" || lower == "owner"
             ) {
                 continue
             }

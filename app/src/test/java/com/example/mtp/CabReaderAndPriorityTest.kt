@@ -101,6 +101,154 @@ class CabReaderAndPriorityTest {
     }
 
     @Test
+    fun getDuLogs0x9410_prefersInstalledPackagesCsvAndParsesBomQuotedColumns() {
+        val csvContent = buildString {
+            append('\uFEFF')
+            appendLine("\"Owner\",\"PackageName\",\"Partition\",\"Version\"")
+            appendLine()
+            appendLine("\"Microsoft\",\"Microsoft.MainOS.Production\",\"MainOS\",\"8.10.14219.341\"")
+            appendLine("  Nokia , \"Nokia.SOC8960.Platform\" , MainOS , 8.10.14219.341 ")
+            appendLine("Microsoft,Microsoft.Phone.Res_768x1280,MainOS,8.10.14219.341")
+            appendLine("Microsoft,MS_CommsEnhancementGlobal,MainOS,8.10.14219.341")
+            // Also verify dot-separated identity in another column when column order differs
+            appendLine("8.10.14219.341,MainOS,Microsoft.MainOS.Production_Lang_en-US")
+        }
+        val cabBytes = buildSyntheticMultiFileCab(
+            entries = listOf(
+                "logs\\InstalledPackages.txt" to "PackageName\nFallback.Txt.ShouldNotBeChosen\n".toByteArray(StandardCharsets.UTF_8),
+                "DeviceLogs/SubDir/INSTALLEDPACKAGES.CSV" to csvContent.toByteArray(StandardCharsets.UTF_8)
+            ),
+            mszip = true
+        )
+
+        val fakeTransport = FakeDuLogsMtpTransport(cabBytes)
+        val tempDir = Files.createTempDirectory("getdulogs_csv_test").toFile()
+        val logs = mutableListOf<String>()
+        try {
+            val updater = MtpDuUpdater()
+            val result = updater.executeGetDuLogsOnTransport(fakeTransport, tempDir) { logs.add(it) }
+
+            assertTrue("Expected CSV getdulogs to succeed; err=${result.errorMessage}", result.succeeded)
+            assertEquals(
+                listOf(
+                    "Microsoft.MainOS.Production",
+                    "Nokia.SOC8960.Platform",
+                    "Microsoft.Phone.Res_768x1280",
+                    "MS_CommsEnhancementGlobal",
+                    "Microsoft.MainOS.Production_Lang_en-US"
+                ),
+                result.installedPackageNames
+            )
+            assertFalse(result.installedPackageNames.contains("Fallback.Txt.ShouldNotBeChosen"))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun getDuLogs0x9410_whenNeitherFileFound_listsFirst10DecodedCsvTxtFilesInError() {
+        val entries = (1..12).map { idx ->
+            val ext = if (idx % 2 == 0) "csv" else "txt"
+            "diag\\log_file_$idx.$ext" to "hello $idx".toByteArray(StandardCharsets.UTF_8)
+        } + ("diag\\binary.bin" to byteArrayOf(1, 2, 3))
+
+        val cabBytes = buildSyntheticMultiFileCab(entries = entries, mszip = false)
+        val fakeTransport = FakeDuLogsMtpTransport(cabBytes)
+        val tempDir = Files.createTempDirectory("getdulogs_missing_test").toFile()
+        try {
+            val updater = MtpDuUpdater()
+            val result = updater.executeGetDuLogsOnTransport(fakeTransport, tempDir) {}
+
+            assertFalse("Expected failure when neither InstalledPackages file exists", result.succeeded)
+            val err = result.errorMessage.orEmpty()
+            assertTrue("Error should mention log_file_1.txt: $err", err.contains("log_file_1.txt"))
+            assertTrue("Error should mention log_file_10.csv: $err", err.contains("log_file_10.csv"))
+            assertFalse("Error should cap preview at first 10 .csv/.txt files: $err", err.contains("log_file_11.txt"))
+            assertFalse("Error should exclude binary.bin when .csv/.txt files exist: $err", err.contains("binary.bin"))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    private fun buildSyntheticMultiFileCab(
+        entries: List<Pair<String, ByteArray>>,
+        mszip: Boolean
+    ): ByteArray {
+        val combinedRaw = ByteArrayOutputStream()
+        val offsets = mutableListOf<Int>()
+        for ((_, data) in entries) {
+            offsets.add(combinedRaw.size())
+            combinedRaw.write(data)
+        }
+        val rawAll = combinedRaw.toByteArray()
+
+        val blockPayload: ByteArray = if (!mszip) {
+            rawAll
+        } else {
+            val deflater = Deflater(Deflater.DEFAULT_COMPRESSION, true)
+            deflater.setInput(rawAll)
+            deflater.finish()
+            val out = ByteArrayOutputStream()
+            out.write('C'.code)
+            out.write('K'.code)
+            val buf = ByteArray(4096)
+            while (!deflater.finished()) {
+                val n = deflater.deflate(buf)
+                if (n > 0) out.write(buf, 0, n)
+            }
+            deflater.end()
+            out.toByteArray()
+        }
+
+        val cfHeaderSize = 36
+        val cfFolderSize = 8
+        val cfFilesSection = ByteArrayOutputStream()
+        entries.forEachIndexed { idx, (name, data) ->
+            val nameBytes = name.toByteArray(StandardCharsets.UTF_8)
+            writeU32LE(cfFilesSection, data.size)
+            writeU32LE(cfFilesSection, offsets[idx])
+            writeU16LE(cfFilesSection, 0) // iFolder
+            writeU16LE(cfFilesSection, 0) // date
+            writeU16LE(cfFilesSection, 0) // time
+            writeU16LE(cfFilesSection, 0x80) // UTF-8
+            cfFilesSection.write(nameBytes)
+            cfFilesSection.write(0)
+        }
+        val cfFilesBytes = cfFilesSection.toByteArray()
+        val coffFiles = cfHeaderSize + cfFolderSize
+        val coffCabStart = coffFiles + cfFilesBytes.size
+        val totalCabinetSize = coffCabStart + 8 + blockPayload.size
+
+        val out = ByteArrayOutputStream(totalCabinetSize)
+        out.write(byteArrayOf(0x4D, 0x53, 0x43, 0x46)) // "MSCF"
+        writeU32LE(out, 0)
+        writeU32LE(out, totalCabinetSize)
+        writeU32LE(out, 0)
+        writeU32LE(out, coffFiles)
+        writeU32LE(out, 0)
+        out.write(3)
+        out.write(1)
+        writeU16LE(out, 1) // cFolders
+        writeU16LE(out, entries.size) // cFiles
+        writeU16LE(out, 0)
+        writeU16LE(out, 0)
+        writeU16LE(out, 0)
+
+        writeU32LE(out, coffCabStart)
+        writeU16LE(out, 1) // cCFData
+        writeU16LE(out, if (mszip) CabReader.COMPRESS_MSZIP else CabReader.COMPRESS_NONE)
+
+        out.write(cfFilesBytes)
+
+        writeU32LE(out, 0) // csum
+        writeU16LE(out, blockPayload.size)
+        writeU16LE(out, rawAll.size)
+        out.write(blockPayload)
+
+        return out.toByteArray()
+    }
+
+    @Test
     fun priority1_matchCabUrlsFromInstalledPackages_exactAndCoreManifests() {
         val rawLines = listOf(
             "http://download.windowsupdate.com/d/microsoft.mainos.production.cab",

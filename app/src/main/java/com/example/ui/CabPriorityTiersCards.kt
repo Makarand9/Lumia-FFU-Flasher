@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -53,6 +54,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
@@ -118,8 +120,8 @@ fun CabFlashModeGuardBanner(device: UsbDeviceSummary) {
 
 /**
  * PRIORITY 1 (RECOMMENDED) — Auto-Match via `getdulogs` (`0x9410`) + Universal Online CABs.
- * Reads `DeviceLog.cab` -> `InstalledPackages.txt` from the connected phone, matches exact
- * column-1 package names against `fadilfadz01/Universal_Updater`, and downloads + auto-loads
+ * Reads `DeviceLog.cab` -> `InstalledPackages.csv` (or `.txt` fallback) from the connected phone,
+ * matches exact package names against `fadilfadz01/Universal_Updater`, and downloads + auto-loads
  * the exact matching CABs (+ core manifests).
  */
 @Composable
@@ -274,9 +276,10 @@ fun CabPriorityOneAutoMatchCard(
                     containerColor = TelemetryGreen,
                     contentColor = LumiaDeepBg
                 ),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(48.dp)
+                    .heightIn(min = 48.dp)
                     .testTag("cab_getdulogs_button")
             ) {
                 if (state.isReadingDuLogs) {
@@ -288,7 +291,9 @@ fun CabPriorityOneAutoMatchCard(
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = stringResource(R.string.cab_p1_reading_btn),
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        textAlign = TextAlign.Center
                     )
                 } else {
                     Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -296,7 +301,8 @@ fun CabPriorityOneAutoMatchCard(
                     Text(
                         text = stringResource(R.string.cab_p1_read_btn),
                         fontWeight = FontWeight.Bold,
-                        maxLines = 1,
+                        maxLines = 2,
+                        textAlign = TextAlign.Center,
                         overflow = TextOverflow.Ellipsis
                     )
                 }

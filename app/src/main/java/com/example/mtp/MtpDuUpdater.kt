@@ -283,16 +283,23 @@ class MtpDuUpdater(
             val cabEntries = CabReader.listFiles(cabFile)
             onLog("DeviceLog.cab contains ${cabEntries.size} file(s): ${cabEntries.take(8).joinToString(", ")}${if (cabEntries.size > 8) ", ..." else ""}")
 
-            val rawInstalledBytes = CabReader.extractFile(cabFile, "InstalledPackages.txt")
-                ?: CabReader.extractFirstMatching(cabFile) { name ->
-                    name.contains("installedpackages", ignoreCase = true) && name.endsWith(".txt", ignoreCase = true)
-                }?.second
-                ?: CabReader.extractFirstMatching(cabFile) { name ->
-                    name.contains("packages", ignoreCase = true) && name.endsWith(".txt", ignoreCase = true)
-                }?.second
+            val extractedPair = CabReader.extractInstalledPackagesFile(cabFile)
 
-            if (rawInstalledBytes == null) {
-                val msg = "DeviceLog.cab decoded cleanly (${cabEntries.size} files), but InstalledPackages.txt was not found."
+            if (extractedPair == null) {
+                val csvTxtFiles = cabEntries.filter { entry ->
+                    val base = CabReader.baseFileName(entry).lowercase()
+                    base.endsWith(".csv") || base.endsWith(".txt")
+                }
+                val inspectedList = if (csvTxtFiles.isNotEmpty()) {
+                    "Decoded .csv/.txt files (${csvTxtFiles.size}): " +
+                        csvTxtFiles.take(10).joinToString(", ") +
+                        if (csvTxtFiles.size > 10) ", ..." else ""
+                } else {
+                    "No .csv/.txt files found; entries: " +
+                        cabEntries.take(10).joinToString(", ") +
+                        if (cabEntries.size > 10) ", ..." else ""
+                }
+                val msg = "DeviceLog.cab decoded cleanly (${cabEntries.size} files), but InstalledPackages.csv / InstalledPackages.txt was not found. $inspectedList"
                 onLog("[ERROR] $msg")
                 return DuLogsResult(
                     succeeded = false,
@@ -303,9 +310,10 @@ class MtpDuUpdater(
                 )
             }
 
+            val (matchedEntryName, rawInstalledBytes) = extractedPair
             val decodedText = CabReader.decodeTextSmart(rawInstalledBytes)
-            val packageNames = CabReader.parseInstalledPackagesColumn1(decodedText)
-            onLog("Extracted InstalledPackages.txt (${rawInstalledBytes.size} bytes) -> parsed ${packageNames.size} unique installed package(s).")
+            val packageNames = CabReader.parseInstalledPackages(decodedText, matchedEntryName)
+            onLog("Extracted $matchedEntryName (${rawInstalledBytes.size} bytes) -> parsed ${packageNames.size} unique installed package(s).")
             if (packageNames.isNotEmpty()) {
                 onLog("Sample packages: ${packageNames.take(5).joinToString(", ")}")
             }
@@ -317,7 +325,7 @@ class MtpDuUpdater(
                 extractedFilesInCab = cabEntries,
                 installedPackagesRawText = decodedText,
                 installedPackageNames = packageNames,
-                errorMessage = if (packageNames.isEmpty()) "InstalledPackages.txt was empty or contained no recognizable package names." else null
+                errorMessage = if (packageNames.isEmpty()) "$matchedEntryName was empty or contained no recognizable package names." else null
             )
         } catch (ex: Exception) {
             val msg = ex.message ?: ex.javaClass.simpleName

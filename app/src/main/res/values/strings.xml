@@ -33,8 +33,8 @@
     <string name="cab_online_delete_packs_btn">Delete Downloaded Packs</string>
     <string name="cab_p1_title">Priority 1 (Recommended): Auto-Match via getdulogs (0x9410)</string>
     <string name="cab_p1_badge">PRIORITY 1 • RECOMMENDED • EXACT MATCH</string>
-    <string name="cab_p1_subtitle">Reads DeviceLog.cab (0x9410) directly from your connected Lumia, decodes InstalledPackages.txt (NONE/MSZIP), and auto-matches exact CABs + core manifests from fadilfadz01/Universal_Updater.</string>
-    <string name="cab_p1_read_btn">1-Tap: Read Phone Packages (getdulogs 0x9410)</string>
+    <string name="cab_p1_subtitle">Reads DeviceLog.cab (0x9410) directly from your connected Lumia, decodes InstalledPackages.csv (NONE/MSZIP), and auto-matches exact CABs + core manifests from fadilfadz01/Universal_Updater.</string>
+    <string name="cab_p1_read_btn">1-Tap: Read Phone Packages (0x9410)</string>
     <string name="cab_p1_reading_btn">Reading DeviceLog.cab (0x9410)…</string>
     <string name="cab_p2_title">Priority 2: Pre-Curated Offline CAB Pack (Local / Hikari Calyx)</string>
     <string name="cab_p2_badge">PRIORITY 2 • OFFLINE FOLDER / .ZIP / .CAB</string>
