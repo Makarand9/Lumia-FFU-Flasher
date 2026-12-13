@@ -18,24 +18,45 @@ jobs:
   build-release:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout code
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
+          java-version: '21'
           distribution: 'temurin'
-          java-version: '17'
 
-      - name: Setup Gradle
+      - name: Setup Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+
+      - name: Accept Android SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+
+      - name: Ensure release keystore exists
+        run: |
+          if [ ! -f my-upload-key.jks ]; then
+            keytool -genkeypair -v \
+              -keystore my-upload-key.jks \
+              -storepass android \
+              -keypass android \
+              -alias upload \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=${{ github.event.repository.name }},O=Android,C=US"
+          fi
 
       - name: Build Release APK
-        run: |
-          chmod +x ./gradlew
-          ./gradlew assembleRelease
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
+          STORE_PASSWORD: android
+          KEY_PASSWORD: android
+        run: gradle assembleRelease --stacktrace
 
-      - name: Prepare Signed APK
+      - name: Prepare Release APK
         id: prep
         run: |
           TAG="${{ github.event.inputs.version || github.ref_name }}"
@@ -48,28 +69,13 @@ jobs:
             exit 1
           fi
 
-          OUT="release-apk/Lumia-FFU-Flasher-${TAG}.apk"
-
-          if [[ "$APK" == *"-unsigned.apk" ]]; then
-            BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
-            keytool -genkeypair -v \
-              -keystore temp.jks -storepass android -keypass android \
-              -alias lumia -keyalg RSA -keysize 2048 -validity 10000 \
-              -dname "CN=LumiaFFUFlasher,O=Android,C=US"
-            "$BUILD_TOOLS/zipalign" -v -p 4 "$APK" aligned.apk
-            "$BUILD_TOOLS/apksigner" sign \
-              --ks temp.jks --ks-key-alias lumia \
-              --ks-pass pass:android --key-pass pass:android \
-              --out "$OUT" aligned.apk
-          else
-            cp "$APK" "$OUT"
-          fi
+          cp "$APK" "release-apk/${{ github.event.repository.name }}-${TAG}.apk"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.prep.outputs.tag }}
-          name: Lumia FFU Flasher ${{ steps.prep.outputs.tag }}
+          name: ${{ github.event.repository.name }} ${{ steps.prep.outputs.tag }}
           generate_release_notes: true
           files: release-apk/*.apk
           
