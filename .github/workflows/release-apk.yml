@@ -1,0 +1,75 @@
+name: Build & Publish Release APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release tag (e.g. v1.0.1)'
+        required: true
+        default: 'v1.0.1'
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Release APK
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleRelease
+
+      - name: Prepare Signed APK
+        id: prep
+        run: |
+          TAG="${{ github.event.inputs.version || github.ref_name }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          mkdir -p release-apk
+
+          APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          if [ -z "$APK" ]; then
+            echo "No release APK found!"
+            exit 1
+          fi
+
+          OUT="release-apk/Lumia-FFU-Flasher-${TAG}.apk"
+
+          if [[ "$APK" == *"-unsigned.apk" ]]; then
+            BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+            keytool -genkeypair -v \
+              -keystore temp.jks -storepass android -keypass android \
+              -alias lumia -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=LumiaFFUFlasher,O=Android,C=US"
+            "$BUILD_TOOLS/zipalign" -v -p 4 "$APK" aligned.apk
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks temp.jks --ks-key-alias lumia \
+              --ks-pass pass:android --key-pass pass:android \
+              --out "$OUT" aligned.apk
+          else
+            cp "$APK" "$OUT"
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.prep.outputs.tag }}
+          name: Lumia FFU Flasher ${{ steps.prep.outputs.tag }}
+          generate_release_notes: true
+          files: release-apk/*.apk
+          
