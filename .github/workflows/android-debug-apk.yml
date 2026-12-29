@@ -67,8 +67,37 @@ jobs:
       - name: Run Unit Tests
         run: gradle :app:testDebugUnitTest --stacktrace
 
+      - name: Prepare Release APK & ZIP
+        id: prep
+        if: github.event_name != 'pull_request'
+        run: |
+          TAG="build-${{ github.run_number }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          mkdir -p release-out
+
+          APK=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          if [ -z "$APK" ]; then
+            echo "No debug APK found!"
+            exit 1
+          fi
+
+          cp "$APK" "release-out/Lumia-FFU-Flasher-${TAG}.apk"
+          zip -j "release-out/Lumia-FFU-Flasher-${TAG}-APK.zip" "release-out/Lumia-FFU-Flasher-${TAG}.apk"
+
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: lumia-ffu-flasher-debug-apk
           path: app/build/outputs/apk/debug/*.apk
+
+      - name: Publish to GitHub Releases
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.prep.outputs.tag }}
+          name: Lumia FFU Flasher (${{ steps.prep.outputs.tag }})
+          make_latest: true
+          generate_release_notes: true
+          files: |
+            release-out/*.apk
+            release-out/*.zip
