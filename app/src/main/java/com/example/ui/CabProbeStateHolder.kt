@@ -52,6 +52,7 @@ data class CabProbeUiState(
     val lastSummary: MtpScanSummary? = null,
     val lastUpdateResult: CabUpdateResult? = null,
     val lastDuLogsResult: DuLogsResult? = null,
+    val duLogsTriggeredFromPriority2: Boolean = false,
     val logLines: List<String> = emptyList(),
     // Universal Online CAB Pack Downloader state (Priority 1 Auto-Match + Priority 3 Manual Fallback)
     val availableBuilds: List<CabBuildOption> = defaultBuildOptions,
@@ -184,6 +185,7 @@ class CabProbeStateHolder(
         _uiState.value = current.copy(
             isReadingDuLogs = true,
             lastDuLogsResult = null,
+            duLogsTriggeredFromPriority2 = false,
             logLines = current.logLines + listOf(
                 "[${nowStamp()}] Priority 1: Reading installed phone packages via getdulogs (0x9410)..."
             )
@@ -644,6 +646,7 @@ class CabProbeStateHolder(
         _uiState.value = current.copy(
             isReadingDuLogs = true,
             lastDuLogsResult = null,
+            duLogsTriggeredFromPriority2 = true,
             packageError = null,
             logLines = current.logLines + listOf(
                 "[${nowStamp()}] WPCabFilter: Reading installed phone packages via getdulogs (0x9410) before filtering ${source.size} local CAB(s)..."
@@ -689,12 +692,22 @@ class CabProbeStateHolder(
 
         _uiState.value = current.copy(isFilteringLocalPackages = true, packageError = null)
         scope.launch {
-            val filterResult = withContext(Dispatchers.Default) {
-                LocalCabFilter.filterLocalPackages(
-                    packages = source,
-                    installedPackagesRawText = duRes.installedPackagesRawText,
-                    installedPackageNames = duRes.installedPackageNames
+            val filterResult = try {
+                withContext(Dispatchers.Default) {
+                    LocalCabFilter.filterLocalPackages(
+                        packages = source,
+                        installedPackagesRawText = duRes.installedPackagesRawText,
+                        installedPackageNames = duRes.installedPackageNames
+                    )
+                }
+            } catch (ex: Exception) {
+                AppLogger.logException(ex, "WPCabFilter failed")
+                appendLogBlock("WPCabFilter error: ${ex.message ?: ex.javaClass.simpleName}")
+                _uiState.value = _uiState.value.copy(
+                    isFilteringLocalPackages = false,
+                    packageError = "WPCabFilter error: ${ex.message ?: ex.javaClass.simpleName}"
                 )
+                return@launch
             }
             val matchedMb = formatMb(filterResult.matched.sumOf { it.sizeBytes })
             val inputMb = formatMb(source.sumOf { it.sizeBytes })

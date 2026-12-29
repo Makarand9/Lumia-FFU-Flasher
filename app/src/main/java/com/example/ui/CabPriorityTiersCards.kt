@@ -309,7 +309,8 @@ fun CabPriorityOneAutoMatchCard(
             }
 
             // Result of getdulogs 0x9410 + Step B: Auto-Match & Download Exact CABs
-            state.lastDuLogsResult?.let { duRes ->
+            // Keep collapsed when triggered from Priority 2 (WPCabFilter) so the screen doesn't jump away from Priority 2
+            state.lastDuLogsResult?.takeIf { !state.duLogsTriggeredFromPriority2 }?.let { duRes ->
                 val accent = if (duRes.succeeded) TelemetryGreen else TelemetryRed
                 Surface(
                     color = LumiaSurfaceElevated,

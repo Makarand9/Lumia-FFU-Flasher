@@ -506,7 +506,7 @@ fun CabProbeScreen(
 
                                 if (state.localFilterApplied) {
                                     Text(
-                                        text = "WPCabFilter active: ${state.selectedPackages.size} of ${state.unfilteredLocalPackages.size} CABs matched your phone (${state.localFilterExcludedCount} mismatched excluded). Ready to push!",
+                                        text = "WPCabFilter active: ${state.selectedPackages.size} of ${state.unfilteredLocalPackages.size} CABs matched (${"%.2f".format(totalMb)} MB, ${state.localFilterExcludedCount} excluded). Ready to push!",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = TelemetryGreen
                                     )
