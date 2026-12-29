@@ -14,6 +14,7 @@ import com.example.mtp.CabPushProgress
 import com.example.mtp.CabUpdateResult
 import com.example.mtp.DownloadedCabPackInfo
 import com.example.mtp.DuLogsResult
+import com.example.mtp.LocalCabFilter
 import com.example.mtp.MtpDuScanner
 import com.example.mtp.MtpDuUpdater
 import com.example.mtp.MtpScanSummary
@@ -41,6 +42,10 @@ data class CabProbeUiState(
     val isReadingDuLogs: Boolean = false,
     val isLoadingPackages: Boolean = false,
     val selectedPackages: List<CabPackageItem> = emptyList(),
+    val unfilteredLocalPackages: List<CabPackageItem> = emptyList(),
+    val localFilterApplied: Boolean = false,
+    val localFilterExcludedCount: Int = 0,
+    val isFilteringLocalPackages: Boolean = false,
     val packageSourceLabel: String? = null,
     val packageError: String? = null,
     val pushProgress: CabPushProgress? = null,
@@ -63,7 +68,7 @@ data class CabProbeUiState(
     val downloadedPacks: List<DownloadedCabPackInfo> = emptyList()
 ) {
     val isBusy: Boolean
-        get() = isScanning || isCleaning || isPushing || isReadingDuLogs || isDownloadingPack
+        get() = isScanning || isCleaning || isPushing || isReadingDuLogs || isDownloadingPack || isFilteringLocalPackages
 
     val totalSelectedBytes: Long
         get() = selectedPackages.sumOf { it.sizeBytes.coerceAtLeast(0L) }
@@ -251,6 +256,9 @@ class CabProbeStateHolder(
                     lastDownloadResult = result,
                     downloadedPacks = packs,
                     selectedPackages = result.packages,
+                    unfilteredLocalPackages = emptyList(),
+                    localFilterApplied = false,
+                    localFilterExcludedCount = 0,
                     packageSourceLabel = "Auto-Matched (${build.buildId} • getdulogs 0x9410)",
                     packageError = null,
                     lastUpdateResult = null
@@ -319,6 +327,9 @@ class CabProbeStateHolder(
                     lastDownloadResult = result,
                     downloadedPacks = packs,
                     selectedPackages = result.packages,
+                    unfilteredLocalPackages = emptyList(),
+                    localFilterApplied = false,
+                    localFilterExcludedCount = 0,
                     packageSourceLabel = "Online Pack (${filter.build.buildId} • ${filter.resolutionId} • ${filter.socId})",
                     packageError = null,
                     lastUpdateResult = null
@@ -351,6 +362,9 @@ class CabProbeStateHolder(
                 appendLogBlock("Loaded saved CAB pack '${pack.folderName}': ${items.size} file(s) (${formatMb(pack.totalBytes)} MB)")
                 _uiState.value = _uiState.value.copy(
                     selectedPackages = items,
+                    unfilteredLocalPackages = emptyList(),
+                    localFilterApplied = false,
+                    localFilterExcludedCount = 0,
                     packageSourceLabel = "Saved Pack (${pack.folderName})",
                     packageError = null,
                     lastUpdateResult = null
@@ -513,10 +527,16 @@ class CabProbeStateHolder(
                     _uiState.value = _uiState.value.copy(
                         isLoadingPackages = false,
                         selectedPackages = items,
+                        unfilteredLocalPackages = items,
+                        localFilterApplied = false,
+                        localFilterExcludedCount = 0,
                         packageSourceLabel = "Folder (${items.size} packages)",
                         packageError = null,
                         lastUpdateResult = null
                     )
+                    if (_uiState.value.lastDuLogsResult?.succeeded == true && items.size > 1) {
+                        appendLogBlock("Tip: Phone InstalledPackages already loaded — tap 'Apply WPCabFilter' to filter this folder for your Lumia.")
+                    }
                 }
             } catch (ex: Exception) {
                 AppLogger.logException(ex, "Failed scanning CAB folder")
@@ -547,6 +567,9 @@ class CabProbeStateHolder(
                     _uiState.value = _uiState.value.copy(
                         isLoadingPackages = false,
                         selectedPackages = items,
+                        unfilteredLocalPackages = items,
+                        localFilterApplied = false,
+                        localFilterExcludedCount = 0,
                         packageSourceLabel = "Picked Files (${items.size} packages)",
                         packageError = null,
                         lastUpdateResult = null
@@ -580,6 +603,9 @@ class CabProbeStateHolder(
                     _uiState.value = _uiState.value.copy(
                         isLoadingPackages = false,
                         selectedPackages = items,
+                        unfilteredLocalPackages = items,
+                        localFilterApplied = false,
+                        localFilterExcludedCount = 0,
                         packageSourceLabel = "ZIP Package (${items.size} entries)",
                         packageError = null,
                         lastUpdateResult = null
@@ -595,10 +621,148 @@ class CabProbeStateHolder(
         }
     }
 
+    /**
+     * Built-in WPCabFilter (1-Tap): If phone packages are not yet loaded, reads `DeviceLog.cab`
+     * via `getdulogs (0x9410)` first, then filters the loaded local folder / ZIP / file selection
+     * against the phone's `InstalledPackages.csv` / `.txt`.
+     */
+    fun readPhonePackagesAndFilterLocalCabs(preferredDeviceName: String? = null) {
+        val current = _uiState.value
+        if (current.isBusy) return
+        val source = current.unfilteredLocalPackages.ifEmpty { current.selectedPackages }
+        if (source.isEmpty()) {
+            appendLogBlock("WPCabFilter: Select a local CAB folder, files, or .zip first.")
+            return
+        }
+
+        val existingDu = current.lastDuLogsResult
+        if (existingDu?.succeeded == true && existingDu.installedPackageNames.isNotEmpty()) {
+            applyLocalWpCabFilter()
+            return
+        }
+
+        _uiState.value = current.copy(
+            isReadingDuLogs = true,
+            lastDuLogsResult = null,
+            packageError = null,
+            logLines = current.logLines + listOf(
+                "[${nowStamp()}] WPCabFilter: Reading installed phone packages via getdulogs (0x9410) before filtering ${source.size} local CAB(s)..."
+            )
+        )
+
+        scope.launch {
+            val duResult = withContext(Dispatchers.IO) {
+                usbTransport.operationMutex.withLock {
+                    usbTransport.refreshDevices()
+                    updater.fetchDuLogs0x9410(
+                        cacheDir = application.cacheDir,
+                        preferredDeviceName = preferredDeviceName,
+                        onLog = { msg -> appendLogBlock(msg) }
+                    )
+                }
+            }
+            _uiState.value = _uiState.value.copy(
+                isReadingDuLogs = false,
+                lastDuLogsResult = duResult
+            )
+            if (duResult.succeeded && duResult.installedPackageNames.isNotEmpty()) {
+                applyLocalWpCabFilter()
+            } else {
+                appendLogBlock("WPCabFilter aborted: getdulogs (0x9410) did not return InstalledPackages (${duResult.errorMessage ?: "empty list"}). Local selection unchanged.")
+            }
+        }
+    }
+
+    /**
+     * Runs on-device WPCabFilter against the already-loaded local packages using the last
+     * `getdulogs (0x9410)` `InstalledPackages.csv` / `.txt` result.
+     */
+    fun applyLocalWpCabFilter() {
+        val current = _uiState.value
+        if (current.isBusy) return
+        val source = current.unfilteredLocalPackages.ifEmpty { current.selectedPackages }
+        val duRes = current.lastDuLogsResult
+        if (source.isEmpty() || duRes == null || !duRes.succeeded || duRes.installedPackageNames.isEmpty()) {
+            appendLogBlock("WPCabFilter: Need both local CABs and a successful getdulogs (0x9410) read.")
+            return
+        }
+
+        _uiState.value = current.copy(isFilteringLocalPackages = true, packageError = null)
+        scope.launch {
+            val filterResult = withContext(Dispatchers.Default) {
+                LocalCabFilter.filterLocalPackages(
+                    packages = source,
+                    installedPackagesRawText = duRes.installedPackagesRawText,
+                    installedPackageNames = duRes.installedPackageNames
+                )
+            }
+            val matchedMb = formatMb(filterResult.matched.sumOf { it.sizeBytes })
+            val inputMb = formatMb(source.sumOf { it.sizeBytes })
+            val sampleMatched = filterResult.matched.take(8).joinToString(", ") { it.displayName }
+            val sampleExcluded = filterResult.excluded.take(8).joinToString(", ") { it.displayName }
+
+            appendLogBlock(
+                buildString {
+                    appendLine("=== WPCabFilter (Local CAB Auto-Filter) ===")
+                    appendLine("Input: ${filterResult.totalInput} local CAB(s) ($inputMb MB) | Phone InstalledPackages: ${filterResult.installedPackageCount}")
+                    appendLine("Matched: ${filterResult.matched.size} CAB(s) ($matchedMb MB) | Excluded: ${filterResult.excluded.size} CAB(s)")
+                    if (sampleMatched.isNotBlank()) {
+                        appendLine("Matched sample: $sampleMatched${if (filterResult.matched.size > 8) " …" else ""}")
+                    }
+                    if (sampleExcluded.isNotBlank()) {
+                        append("Excluded sample: $sampleExcluded${if (filterResult.excluded.size > 8) " …" else ""}")
+                    }
+                }.trimEnd()
+            )
+
+            if (filterResult.matched.isEmpty()) {
+                _uiState.value = _uiState.value.copy(
+                    isFilteringLocalPackages = false,
+                    unfilteredLocalPackages = source,
+                    localFilterApplied = false,
+                    localFilterExcludedCount = 0,
+                    packageError = "WPCabFilter matched 0 of ${filterResult.totalInput} local CABs against ${filterResult.installedPackageCount} phone packages. Check the log or verify this CAB pack matches your device."
+                )
+            } else {
+                _uiState.value = _uiState.value.copy(
+                    isFilteringLocalPackages = false,
+                    selectedPackages = filterResult.matched,
+                    unfilteredLocalPackages = source,
+                    localFilterApplied = true,
+                    localFilterExcludedCount = filterResult.excluded.size,
+                    packageSourceLabel = "WPCabFilter (${filterResult.matched.size}/${filterResult.totalInput} matched)",
+                    packageError = null,
+                    lastUpdateResult = null
+                )
+            }
+        }
+    }
+
+    /**
+     * Restores the full unfiltered local package list after running WPCabFilter.
+     */
+    fun restoreUnfilteredLocalPackages() {
+        val current = _uiState.value
+        if (current.isBusy || current.unfilteredLocalPackages.isEmpty()) return
+        val restored = current.unfilteredLocalPackages
+        appendLogBlock("WPCabFilter cleared: restored all ${restored.size} unfiltered local CAB(s) (${formatMb(restored.sumOf { it.sizeBytes })} MB).")
+        _uiState.value = current.copy(
+            selectedPackages = restored,
+            localFilterApplied = false,
+            localFilterExcludedCount = 0,
+            packageSourceLabel = "Local Unfiltered (${restored.size} packages)",
+            packageError = null,
+            lastUpdateResult = null
+        )
+    }
+
     fun clearSelectedPackages() {
         if (_uiState.value.isBusy) return
         _uiState.value = _uiState.value.copy(
             selectedPackages = emptyList(),
+            unfilteredLocalPackages = emptyList(),
+            localFilterApplied = false,
+            localFilterExcludedCount = 0,
             packageSourceLabel = null,
             packageError = null,
             pushProgress = null

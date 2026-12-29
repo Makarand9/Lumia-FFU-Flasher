@@ -39,6 +39,11 @@
     <string name="cab_p2_title">Priority 2: Pre-Curated Offline CAB Pack (Local / Hikari Calyx)</string>
     <string name="cab_p2_badge">PRIORITY 2 • OFFLINE FOLDER / .ZIP / .CAB</string>
     <string name="cab_p2_guide_btn">Which Offline Folder to Pick? (All Models)</string>
+    <string name="cab_p2_wpfilter_title">Built-in WPCabFilter (Filter Local CABs by Phone)</string>
+    <string name="cab_p2_wpfilter_subtitle">Matches your local folder/.zip against this Lumia\'s InstalledPackages.csv (0x9410) — required for unfiltered packs like WP8.1 GDR2 (8.10.15153.165).</string>
+    <string name="cab_p2_wpfilter_read_and_filter_btn">1-Tap: Read Phone (0x9410) &amp; Filter Local CABs</string>
+    <string name="cab_p2_wpfilter_apply_btn">Apply WPCabFilter</string>
+    <string name="cab_p2_wpfilter_restore_btn">Restore All</string>
     <string name="cab_mode_guard_title">UEFI Flash Mode Detected — MTP CAB Pushing Unavailable</string>
     <string name="cab_mode_guard_body">This phone currently exposes Vendor-Specific 0xFF/0xFF/0xFF Flash endpoints with no MTP 1.1 (Class 6/1/1) interface. MTP getdulogs &amp; CAB pushing require Normal OS Mode (booted into WP8.1/W10M with screen unlocked). Use the PROBE tab to boot to Normal mode, or reboot the phone normally.</string>
 

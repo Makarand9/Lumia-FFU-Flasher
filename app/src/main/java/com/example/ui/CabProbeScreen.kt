@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -152,6 +153,14 @@ fun CabProbeScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TextSecondary
                             )
+                            if (state.unfilteredLocalPackages.size > 1 && !state.localFilterApplied) {
+                                Text(
+                                    text = "• Note: WPCabFilter was NOT run on these ${state.selectedPackages.size} local CABs. If this is an unfiltered master pack (e.g. WP8.1 GDR2), tap Cancel and run WPCabFilter first.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TelemetryAmber,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
                         }
                     }
                 }
@@ -433,8 +442,134 @@ fun CabProbeScreen(
                         }
                     }
 
-                    if (state.isLoadingPackages) {
+                    if (state.isLoadingPackages || state.isFilteringLocalPackages) {
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+
+                    // Built-in WPCabFilter card for local Folder / Files / .zip selections
+                    if (state.unfilteredLocalPackages.isNotEmpty()) {
+                        val duPackagesCount = state.lastDuLogsResult
+                            ?.takeIf { it.succeeded }
+                            ?.installedPackageNames
+                            ?.size ?: 0
+                        val duReady = duPackagesCount > 0
+                        val borderAccent = if (state.localFilterApplied) TelemetryGreen else TelemetryAmber
+                        Surface(
+                            color = LumiaSurfaceElevated,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, borderAccent.copy(alpha = 0.55f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("cab_p2_wpfilter_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.FilterList,
+                                            contentDescription = null,
+                                            tint = borderAccent,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Text(
+                                            text = stringResource(R.string.cab_p2_wpfilter_title),
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = borderAccent,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                    if (state.localFilterApplied) {
+                                        TextButton(
+                                            onClick = { cabProbeHolder.restoreUnfilteredLocalPackages() },
+                                            enabled = !state.isBusy,
+                                            modifier = Modifier.testTag("cab_p2_wpfilter_restore_button")
+                                        ) {
+                                            Text(
+                                                text = "${stringResource(R.string.cab_p2_wpfilter_restore_btn)} (${state.unfilteredLocalPackages.size})",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = TextSecondary
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (state.localFilterApplied) {
+                                    Text(
+                                        text = "WPCabFilter active: ${state.selectedPackages.size} of ${state.unfilteredLocalPackages.size} CABs matched your phone (${state.localFilterExcludedCount} mismatched excluded). Ready to push!",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = TelemetryGreen
+                                    )
+                                } else {
+                                    Text(
+                                        text = stringResource(R.string.cab_p2_wpfilter_subtitle),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = TextSecondary
+                                    )
+                                    Button(
+                                        onClick = {
+                                            cabProbeHolder.readPhonePackagesAndFilterLocalCabs(
+                                                preferredDeviceName = preferredDevice?.deviceName
+                                            )
+                                        },
+                                        enabled = !state.isBusy && (duReady || !isFlashModeBlocked),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = if (duReady) TelemetryGreen else LumiaCyan,
+                                            contentColor = LumiaDeepBg
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 46.dp)
+                                            .testTag("cab_p2_wpfilter_apply_button")
+                                    ) {
+                                        if (state.isReadingDuLogs || state.isFilteringLocalPackages) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                                color = LumiaDeepBg
+                                            )
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Text(
+                                                text = if (state.isReadingDuLogs) {
+                                                    stringResource(R.string.cab_p1_reading_btn)
+                                                } else {
+                                                    "Filtering local CABs…"
+                                                },
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = Icons.Default.FilterList,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = if (duReady) {
+                                                    "${stringResource(R.string.cab_p2_wpfilter_apply_btn)} ($duPackagesCount phone pkgs)"
+                                                } else {
+                                                    stringResource(R.string.cab_p2_wpfilter_read_and_filter_btn)
+                                                },
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     state.packageError?.let { err ->
